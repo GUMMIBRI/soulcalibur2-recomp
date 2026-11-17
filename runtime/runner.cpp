@@ -647,6 +647,11 @@ bool lobbyCame;
 
 void OnlineLobbyFetch()
 {
+#if defined(SC2_PS5)
+    // The shared lobby client launches a desktop curl subprocess. The native
+    // console app has no such backend, so opening the menu must skip the fetch.
+    return;
+#else
     if (lobbyFetch.valid()) return;
     lobbyFetch = std::async(std::launch::async, [] {
         std::vector<launcher::OpenMatch> found;
@@ -658,6 +663,7 @@ void OnlineLobbyFetch()
         }
         return matches;
     });
+#endif
 }
 
 bool OnlineLobby(std::vector<OpenMatch> &matches)

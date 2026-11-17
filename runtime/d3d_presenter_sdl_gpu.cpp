@@ -4,6 +4,8 @@
 #if defined(SC2_PS5)
 #include "sc2_fsr.h"
 extern "C" void sc2_ps5_log_stage(const char *) __attribute__((weak));
+extern "C" int sc2_ps5_diag_arena_draw_active(void) __attribute__((weak));
+extern "C" uint32_t sc2_ps5_diag_fighter_draw_scene(void) __attribute__((weak));
 #endif
 /* The presenter backend for macOS (Metal) and Linux (Vulkan), through
    SDL_GPU. It follows the Direct3D 11 backend (d3d_presenter_d3d11.cpp) call
@@ -53,6 +55,8 @@ extern "C" void sc2_ps5_log_stage(const char *) __attribute__((weak));
 
 #if defined(SC2_PS5)
 #include "sc2_ps5_progress.h"
+#include <pthread.h>
+#include <pthread_np.h>
 #define SC2_PROGRESS_JOIN_(a, b) a##b
 #define SC2_PROGRESS_JOIN(a, b) SC2_PROGRESS_JOIN_(a, b)
 #define SC2_PROGRESS(presenter, phase, object) \
@@ -338,6 +342,10 @@ struct QueuedDraw {
     uint8_t stencil_ref = 0u;
     SDL_GPUViewport viewport{};
     SDL_Rect scissor{};
+#if defined(SC2_PS5)
+    bool arena = false;
+    uint32_t fighter_scene = 0;
+#endif
 };
 
 /* Draws for one bound target, recorded as one render pass when the target
@@ -425,6 +433,15 @@ struct RecompD3dPresenter {
     SDL_GPUCommandBuffer *command_buffer = nullptr;
 #if defined(SC2_PS5)
     SC2PS5Progress progress;
+    unsigned select_trace_epoch = 0;
+    unsigned select_trace_first_frame = 0;
+    bool submit_failure_reported = false;
+    bool swapchain_failure_reported = false;
+    bool arena_encoded = false;
+    bool fighter_encoded[2] = {};
+    bool arena_in_commands = false;
+    SDL_GPUFence *arena_fence = nullptr;
+    unsigned arena_fence_polls = 0u;
 #endif
 
     std::mutex shader_lock;
@@ -486,6 +503,35 @@ namespace {
 RecompD3dPresenter *active_presenter;
 bool immediate_present;
 
+#if defined(SC2_PS5)
+// Trace the first presents of each scene-6 epoch, then sample every 32nd.
+// This cadence is independent of the older texture/pipeline novelty probes.
+unsigned beginSelectPresentTrace(RecompD3dPresenter *presenter)
+{
+    if (!sc2_ps5_log_stage || !sc2_ps5_diag_scene_generation || !sc2_ps5_diag_scene_id) return 0;
+    const unsigned epoch = sc2_ps5_diag_scene_generation();
+    if (!epoch || sc2_ps5_diag_scene_id() != 6) return 0;
+    if (presenter->select_trace_epoch != epoch) {
+        presenter->select_trace_epoch = epoch;
+        presenter->select_trace_first_frame = presenter->present_count;
+    }
+    const unsigned frame_in_epoch = presenter->present_count - presenter->select_trace_first_frame;
+    return frame_in_epoch < 32 || frame_in_epoch % 32 == 0 ? epoch : 0;
+}
+
+void logSelectBoundary(const RecompD3dPresenter *presenter, unsigned epoch,
+                       const char *phase, const char *detail = "")
+{
+    if (!sc2_ps5_log_stage) return;
+    const int saved_errno = errno;
+    char line[256];
+    std::snprintf(line, sizeof line, "select-boundary epoch=%u frame=%u phase=%s %s",
+        epoch, presenter->present_count, phase, detail);
+    sc2_ps5_log_stage(line);
+    errno = saved_errno;
+}
+#endif
+
 uint32_t presentClientWidth(const RecompD3dPresenter *presenter, uint64_t height)
 {
     return static_cast<uint32_t>(presenter->widescreen
@@ -542,13 +588,71 @@ SDL_GPUCommandBuffer *commandBuffer(RecompD3dPresenter *presenter)
     return presenter->command_buffer;
 }
 
-void submitCommands(RecompD3dPresenter *presenter)
+SDL_GPUFence *submitCommandsWithFence(RecompD3dPresenter *presenter, SDL_GPUCommandBuffer *commands)
 {
-    if (presenter->command_buffer != nullptr) {
-        SC2_PROGRESS(presenter, "submit-command-buffer", presenter->command_buffer);
-        SDL_SubmitGPUCommandBuffer(presenter->command_buffer);
+    SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(commands);
+    presenter->command_buffer = nullptr;
+    return fence;
+}
+
+#if defined(SC2_PS5)
+bool takeArenaSubmission(RecompD3dPresenter *presenter)
+{
+    const bool arena = presenter->arena_in_commands;
+    presenter->arena_in_commands = false;
+    return arena;
+}
+
+void pollArenaFence(RecompD3dPresenter *presenter, bool final_poll = false)
+{
+    if (presenter->arena_fence == nullptr) return;
+    const bool complete = SDL_QueryGPUFence(presenter->device, presenter->arena_fence);
+    if (!complete && !final_poll && ++presenter->arena_fence_polls < 120u) return;
+    sc2_ps5_log_stage(complete ? "arena-gpu fence-complete" : "arena-gpu fence-unobserved");
+    SDL_ReleaseGPUFence(presenter->device, presenter->arena_fence);
+    presenter->arena_fence = nullptr;
+}
+#endif
+
+SDL_GPUFence *submitCallerOwnedFence(RecompD3dPresenter *presenter, SDL_GPUCommandBuffer *commands)
+{
+    SDL_GPUFence *fence = submitCommandsWithFence(presenter, commands);
+#if defined(SC2_PS5)
+    if (takeArenaSubmission(presenter)) {
+        sc2_ps5_log_stage(fence ? "arena-gpu submitted-caller-fence" : "arena-gpu submit-failed");
+        if (fence && SDL_QueryGPUFence(presenter->device, fence))
+            sc2_ps5_log_stage("arena-gpu fence-complete");
+    }
+#endif
+    return fence;
+}
+
+bool submitCommands(RecompD3dPresenter *presenter)
+{
+    if (presenter->command_buffer == nullptr) return true;
+    bool submitted;
+#if defined(SC2_PS5)
+    SC2PS5Progress::Scope progress(presenter->progress, "submit-command-buffer",
+        reinterpret_cast<uintptr_t>(presenter->command_buffer));
+    if (takeArenaSubmission(presenter)) {
+        presenter->arena_fence = submitCommandsWithFence(presenter, presenter->command_buffer);
+        submitted = presenter->arena_fence != nullptr;
+        sc2_ps5_log_stage(submitted ? "arena-gpu submitted" : "arena-gpu submit-failed");
+    } else
+#endif
+    {
+        submitted = SDL_SubmitGPUCommandBuffer(presenter->command_buffer);
         presenter->command_buffer = nullptr;
     }
+#if defined(SC2_PS5)
+    progress.result(submitted);
+    if (!submitted && !presenter->submit_failure_reported) {
+        presenter->submit_failure_reported = true;
+        const unsigned epoch = sc2_ps5_diag_scene_generation ? sc2_ps5_diag_scene_generation() : 0;
+        logSelectBoundary(presenter, epoch, "first-submit-failure", SDL_GetError());
+    }
+#endif
+    return submitted;
 }
 
 SDL_GPUTexture *createTexture(RecompD3dPresenter *presenter, SDL_GPUTextureType type,
@@ -1500,6 +1604,10 @@ ShaderPair lookupShaders(RecompD3dPresenter *presenter, const RecompD3dDrawShade
 // ponytail: fixed list; vertex-program shaders and unlisted FVFs still compile on first use.
 void precompileDrawShaders(RecompD3dPresenter *presenter)
 {
+#if defined(SC2_PS5)
+    pthread_set_name_np(pthread_self(), "SC2-shader");
+    if (sc2_ps5_log_stage) sc2_ps5_log_stage("thread-role SC2-shader boot precompile entered");
+#endif
     const auto start = std::chrono::steady_clock::now();
     unsigned compiled = 0u;
     for (const uint32_t fvf : kRecompD3dBootDrawFvfs) {
@@ -1510,6 +1618,9 @@ void precompileDrawShaders(RecompD3dPresenter *presenter)
     std::fprintf(stderr, "recomp d3d presenter: precompiled %u draw shaders in %lld ms\n", compiled,
         static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - start).count()));
+#if defined(SC2_PS5)
+    if (sc2_ps5_log_stage) sc2_ps5_log_stage("thread-role SC2-shader boot precompile returning");
+#endif
 }
 
 SDL_GPUBlendFactor hostBlendFactor(RecompD3dBlendFactor factor, bool alpha_channel)
@@ -1778,21 +1889,31 @@ bool ensureRingCapacity(RecompD3dPresenter *presenter, SDL_GPUBuffer *&buffer,
     SDL_GPUTransferBuffer *&transfer, uint32_t &capacity, uint32_t &used, uint32_t required,
     SDL_GPUBufferUsageFlags usage)
 {
-    if (buffer != nullptr && required <= capacity) return true;
-    // The command buffer may still read the old buffer; submit it first.
-    submitCommands(presenter);
+    if (buffer != nullptr && transfer != nullptr && required <= capacity) return true;
     uint32_t size = std::max(capacity, usage == SDL_GPU_BUFFERUSAGE_VERTEX
         ? kInitialVertexCapacity : kInitialIndexCapacity);
-    while (size < required) size *= 2u;
+    while (size < required) {
+        if (size > UINT32_MAX / 2u) return false;
+        size *= 2u;
+    }
+    SDL_GPUBufferCreateInfo buffer_info{usage, size, 0};
+    SDL_GPUBuffer *replacement_buffer = SDL_CreateGPUBuffer(presenter->device, &buffer_info);
+    if (replacement_buffer == nullptr) return false;
+    SDL_GPUTransferBufferCreateInfo transfer_info{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, size, 0};
+    SDL_GPUTransferBuffer *replacement_transfer = SDL_CreateGPUTransferBuffer(presenter->device, &transfer_info);
+    // Preserve the live ring if the replacement or preceding submission fails.
+    if (replacement_transfer == nullptr || !submitCommands(presenter)) {
+        if (replacement_transfer != nullptr) SDL_ReleaseGPUTransferBuffer(presenter->device, replacement_transfer);
+        SDL_ReleaseGPUBuffer(presenter->device, replacement_buffer);
+        return false;
+    }
     if (buffer != nullptr) SDL_ReleaseGPUBuffer(presenter->device, buffer);
     if (transfer != nullptr) SDL_ReleaseGPUTransferBuffer(presenter->device, transfer);
-    SDL_GPUBufferCreateInfo buffer_info{usage, size, 0};
-    buffer = SDL_CreateGPUBuffer(presenter->device, &buffer_info);
-    SDL_GPUTransferBufferCreateInfo transfer_info{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, size, 0};
-    transfer = SDL_CreateGPUTransferBuffer(presenter->device, &transfer_info);
-    capacity = buffer != nullptr && transfer != nullptr ? size : 0u;
+    buffer = replacement_buffer;
+    transfer = replacement_transfer;
+    capacity = size;
     used = 0u;
-    return capacity != 0u;
+    return true;
 }
 
 /* Uploads one ring's segment bytes, cycling the ring when it wraps. */
@@ -1801,10 +1922,11 @@ bool uploadRing(RecompD3dPresenter *presenter, SDL_GPUCopyPass *pass, SDL_GPUBuf
     uint32_t &base)
 {
     SC2_PROGRESS(presenter, "upload-ring", buffer);
+    if (bytes.empty() || bytes.size() > capacity || !buffer || !transfer) return false;
     const uint32_t size = static_cast<uint32_t>(bytes.size());
-    base = (used + 255u) & ~255u;
-    const bool wrap = base + size > capacity;
-    if (wrap) base = 0u;
+    const uint64_t aligned = (static_cast<uint64_t>(used) + 255u) & ~uint64_t{255u};
+    const bool wrap = aligned + size > capacity;
+    base = wrap ? 0u : static_cast<uint32_t>(aligned);
     void *mapped = SDL_MapGPUTransferBuffer(presenter->device, transfer, wrap);
     if (mapped == nullptr) return false;
     std::memcpy(static_cast<uint8_t *>(mapped) + base, bytes.data(), size);
@@ -1824,12 +1946,13 @@ void flushSegment(RecompD3dPresenter *presenter)
         releaseRetiredTextures(presenter);
         return;
     }
-    const uint32_t vertex_bytes = static_cast<uint32_t>(segment.vertex_data.size());
-    const uint32_t index_bytes = static_cast<uint32_t>(segment.index_data.size());
-    bool ready = ensureRingCapacity(presenter, presenter->vertex_buffer, presenter->vertex_transfer,
-            presenter->vertex_capacity, presenter->vertex_used, vertex_bytes, SDL_GPU_BUFFERUSAGE_VERTEX) &&
+    bool ready = segment.vertex_data.size() <= UINT32_MAX && segment.index_data.size() <= UINT32_MAX &&
+        ensureRingCapacity(presenter, presenter->vertex_buffer, presenter->vertex_transfer,
+            presenter->vertex_capacity, presenter->vertex_used,
+            static_cast<uint32_t>(segment.vertex_data.size()), SDL_GPU_BUFFERUSAGE_VERTEX) &&
         ensureRingCapacity(presenter, presenter->index_buffer, presenter->index_transfer,
-            presenter->index_capacity, presenter->index_used, index_bytes, SDL_GPU_BUFFERUSAGE_INDEX);
+            presenter->index_capacity, presenter->index_used,
+            static_cast<uint32_t>(segment.index_data.size()), SDL_GPU_BUFFERUSAGE_INDEX);
     SDL_GPUCommandBuffer *commands = ready ? commandBuffer(presenter) : nullptr;
     uint32_t vertex_base = 0u, index_base = 0u;
     if (commands != nullptr) {
@@ -1870,6 +1993,12 @@ void flushSegment(RecompD3dPresenter *presenter)
         uint32_t vertex_offset = UINT32_MAX, index_offset = UINT32_MAX;
         for (const QueuedDraw &draw : segment.draws) {
             SC2_PROGRESS(presenter, "encode-indexed-draw", draw.pipeline);
+#if defined(SC2_PS5)
+            const bool trace_fighter = sc2_ps5_log_stage && (draw.fighter_scene == 7u || draw.fighter_scene == 10u) &&
+                !presenter->fighter_encoded[draw.fighter_scene == 7u];
+            if (trace_fighter) sc2_ps5_log_stage(draw.fighter_scene == 7u ?
+                "fighter-gpu encode-enter battle" : "fighter-gpu encode-enter select");
+#endif
             if (draw.pipeline != pipeline) {
                 SDL_BindGPUGraphicsPipeline(pass, draw.pipeline);
                 pipeline = draw.pipeline;
@@ -1922,6 +2051,18 @@ void flushSegment(RecompD3dPresenter *presenter)
                 SDL_SetGPUScissor(pass, &scissor);
             }
             SDL_DrawGPUIndexedPrimitives(pass, draw.index_count, 1u, 0u, 0, 0u);
+#if defined(SC2_PS5)
+            if (trace_fighter) {
+                presenter->fighter_encoded[draw.fighter_scene == 7u] = true;
+                sc2_ps5_log_stage(draw.fighter_scene == 7u ?
+                    "fighter-gpu encode-return battle" : "fighter-gpu encode-return select");
+            }
+            if (draw.arena && !presenter->arena_encoded) {
+                presenter->arena_encoded = true;
+                presenter->arena_in_commands = true;
+                sc2_ps5_log_stage("arena-gpu draw-encoded");
+            }
+#endif
         }
         {
             SC2_PROGRESS(presenter, "end-render-pass", pass);
@@ -2582,6 +2723,12 @@ RecompD3dPresenterError submitDraw(RecompD3dPresenter *presenter, const RecompD3
     }
     queueDraw(presenter, pipeline, vertices, vertex_bytes, indices, index_count, constants,
         draw.program_count != 0u, bindings, static_cast<uint8_t>(draw.depth.stencil_ref));
+#if defined(SC2_PS5)
+    if (!presenter->arena_encoded && sc2_ps5_log_stage && sc2_ps5_diag_arena_draw_active)
+        presenter->segment.draws.back().arena = sc2_ps5_diag_arena_draw_active() != 0;
+    if (sc2_ps5_diag_fighter_draw_scene)
+        presenter->segment.draws.back().fighter_scene = sc2_ps5_diag_fighter_draw_scene();
+#endif
     markWritten(presenter, bound);
     presenter->last_bound = bound;
     ++presenter->draw_count;
@@ -2659,8 +2806,7 @@ RecompD3dPresenterError endVisibility(RecompD3dPresenter *presenter, uint32_t in
         SDL_EndGPUCopyPass(pass);
         /* The result is polled next frame; submitting now, as the SDK's push
            buffer kick does, lets the GPU finish it meanwhile. */
-        query.fence = SDL_SubmitGPUCommandBufferAndAcquireFence(commands);
-        presenter->command_buffer = nullptr;
+        query.fence = submitCallerOwnedFence(presenter, commands);
         if (query.fence == nullptr) {
             releaseQuery(presenter, query);
             return RECOMP_D3D_PRESENTER_HOST_FAILURE;
@@ -2869,8 +3015,7 @@ void dumpTexture(RecompD3dPresenter *presenter, SDL_GPUTexture *texture, uint32_
         SDL_DownloadFromGPUTexture(pass, &region, &destination);
         SDL_EndGPUCopyPass(pass);
     }
-    SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(commands);
-    presenter->command_buffer = nullptr;
+    SDL_GPUFence *fence = submitCallerOwnedFence(presenter, commands);
     if (fence != nullptr) {
         SDL_WaitForGPUFences(presenter->device, true, &fence, 1u);
         SDL_ReleaseGPUFence(presenter->device, fence);
@@ -2904,8 +3049,7 @@ void saveScreenshot(RecompD3dPresenter *presenter, SDL_GPUTexture *frame)
             SDL_DownloadFromGPUTexture(pass, &region, &destination);
             SDL_EndGPUCopyPass(pass);
         }
-        SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(commands);
-        presenter->command_buffer = nullptr;
+        SDL_GPUFence *fence = submitCallerOwnedFence(presenter, commands);
         if (fence != nullptr) {
             SDL_WaitForGPUFences(presenter->device, true, &fence, 1u);
             SDL_ReleaseGPUFence(presenter->device, fence);
@@ -3196,7 +3340,19 @@ RecompD3dPresenterError submitPresent(RecompD3dPresenter *presenter, const Recom
     }
     pumpEvents(presenter);
     if (presenter->close_requested) return RECOMP_D3D_PRESENTER_CLOSED;
+#if defined(SC2_PS5)
+    pollArenaFence(presenter);
+    const unsigned trace_epoch = beginSelectPresentTrace(presenter);
+    if (trace_epoch) {
+        if (presenter->present_count - presenter->select_trace_first_frame == 32)
+            logSelectBoundary(presenter, trace_epoch, "present-trace-sampling", "interval=32");
+        logSelectBoundary(presenter, trace_epoch, "present-flush-enter");
+    }
+#endif
     flushSegment(presenter);
+#if defined(SC2_PS5)
+    if (trace_epoch) logSelectBoundary(presenter, trace_epoch, "present-flush-return");
+#endif
     resolveMain(presenter);
     updateShaderChain(presenter);
     SDL_GPUCommandBuffer *commands = commandBuffer(presenter);
@@ -3236,8 +3392,27 @@ RecompD3dPresenterError submitPresent(RecompD3dPresenter *presenter, const Recom
         const char *path;
     } shaded_shot{};
     const bool swap_acquired = [&] {
-        SC2_PROGRESS(presenter, "wait-acquire-swapchain", commands);
-        return SDL_WaitAndAcquireGPUSwapchainTexture(commands, presenter->window, &swapchain, &swap_width, &swap_height);
+#if defined(SC2_PS5)
+        SC2PS5Progress::Scope progress(presenter->progress, "wait-acquire-swapchain",
+            reinterpret_cast<uintptr_t>(commands));
+        if (trace_epoch) logSelectBoundary(presenter, trace_epoch, "swapchain-enter");
+#endif
+        const bool acquired = SDL_WaitAndAcquireGPUSwapchainTexture(
+            commands, presenter->window, &swapchain, &swap_width, &swap_height);
+#if defined(SC2_PS5)
+        progress.result(acquired);
+        if (trace_epoch) logSelectBoundary(presenter, trace_epoch,
+            acquired ? "swapchain-return" : "swapchain-failed",
+            acquired ? (swapchain ? "image=1" : "image=0") : SDL_GetError());
+        if (!acquired && !presenter->swapchain_failure_reported) {
+            presenter->swapchain_failure_reported = true;
+            if (!trace_epoch) {
+                const unsigned epoch = sc2_ps5_diag_scene_generation ? sc2_ps5_diag_scene_generation() : 0;
+                logSelectBoundary(presenter, epoch, "first-swapchain-failure", SDL_GetError());
+            }
+        }
+#endif
+        return acquired;
     }();
     if (swap_acquired &&
         swapchain != nullptr && swap_width != 0u && swap_height != 0u) {
@@ -3334,9 +3509,21 @@ RecompD3dPresenterError submitPresent(RecompD3dPresenter *presenter, const Recom
         copyGuestBuffer(presenter, presenter->previous_frame, presenter->previous_frame_mips);
     // On a display at a multiple of 60 Hz, the frame's end steers the game's clock (d3d_display_phase).
     recomp_display_phase_follow(presenter->window);
-    if (presenter->command_buffer != nullptr &&
-        recomp_display_phase_submit(presenter->device, presenter->command_buffer)) presenter->command_buffer = nullptr;
+#if defined(SC2_PS5)
+    if (trace_epoch) logSelectBoundary(presenter, trace_epoch, "present-submit-enter");
+#endif
+    const bool display_submitted = presenter->command_buffer != nullptr &&
+        recomp_display_phase_submit(presenter->device, presenter->command_buffer);
+    if (display_submitted) presenter->command_buffer = nullptr;
+#if defined(SC2_PS5)
+    const bool has_commands = presenter->command_buffer != nullptr;
+    const bool submitted = submitCommands(presenter);
+    if (trace_epoch) logSelectBoundary(presenter, trace_epoch, "present-submit-return",
+        display_submitted ? "submitted=display-phase" :
+        has_commands ? (submitted ? "submitted=1" : "submitted=0") : "submitted=none");
+#else
     submitCommands(presenter);
+#endif
     ++presenter->present_count;
     /* RECOMP_D3D_DRAW_LOG_AT=N starts the log at present N too (headless runs). */
     static const char *log_at = std::getenv("RECOMP_D3D_DRAW_LOG_AT");
@@ -3403,6 +3590,7 @@ void releasePresenter(RecompD3dPresenter *presenter)
     submitCommands(presenter);
     SDL_WaitForGPUIdle(presenter->device);
 #if defined(SC2_PS5)
+    pollArenaFence(presenter, true);
     sc2_fsr_destroy(presenter->fsr);
 #endif
     recomp_display_phase_stop();
@@ -3535,6 +3723,8 @@ RecompD3dPresenterError d3d_backend_create(const RecompD3dPresenterConfig *confi
     if (*presenter != nullptr || active_presenter != nullptr) return RECOMP_D3D_PRESENTER_ALREADY_INITIALIZED;
     if (!recomp_shader_compiler_available()) return RECOMP_D3D_PRESENTER_HOST_FAILURE;
 #if defined(SC2_PS5)
+    pthread_set_name_np(pthread_self(), "SC2-present");
+    if (sc2_ps5_log_stage) sc2_ps5_log_stage("thread-role SC2-present presenter owner");
     ps5_fp_ieee();
     SDL_SetLogOutputFunction(sc2SDLLog, nullptr);
     SDL_SetLogPriorities(SDL_LOG_PRIORITY_VERBOSE);
@@ -3728,9 +3918,25 @@ RecompD3dPresenterError d3d_backend_submit(RecompD3dPresenter *presenter, const 
 #if defined(SC2_PS5)
         presenter->progress.frame(presenter->present_count);
         presenter->progress.draw(presenter->draw_count);
+        static thread_local unsigned fighter_samples[2];
+        PS5RenderProbe fighter_probe;
+        const auto &draw = command->data.draw;
+        const uint32_t scene = sc2_ps5_diag_fighter_draw_scene ? sc2_ps5_diag_fighter_draw_scene() : 0u;
+        const auto draws_before = presenter->draw_count;
+        if ((scene == 10u || scene == 7u) && fighter_samples[scene == 7u] < 4u) {
+            const unsigned sample = ++fighter_samples[scene == 7u];
+            fighter_probe = {sample, 0u, scene, 4u, draw.fvf, draw.texture.data, 0u, 0u,
+                draw.index_count, draw.vertex_stride, draw.program_count,
+                draw.has_texture ? uint64_t(draw.texture.format_byte) : UINT64_MAX};
+            ps5RenderProbeEmit(fighter_probe, "fighter-prepare-enter");
+        }
 #endif
         const auto start = std::chrono::steady_clock::now();
         const auto error = submitDraw(presenter, command->data.draw);
+#if defined(SC2_PS5)
+        ps5RenderProbeEmit(fighter_probe, presenter->draw_count > draws_before
+            ? "fighter-queued" : "fighter-not-queued", static_cast<unsigned>(error));
+#endif
         if (presenter->draw_log_active) {
             logDraw(presenter, command->data.draw, error, std::chrono::duration<double, std::micro>(
                 std::chrono::steady_clock::now() - start).count());
@@ -4028,8 +4234,7 @@ RecompD3dPresenterError d3d_backend_read_frame(RecompD3dPresenter *presenter,
         SDL_DownloadFromGPUTexture(pass, &region, &destination);
         SDL_EndGPUCopyPass(pass);
     }
-    SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(commands);
-    presenter->command_buffer = nullptr;
+    SDL_GPUFence *fence = submitCallerOwnedFence(presenter, commands);
     bool read = false;
     if (fence != nullptr) {
         SDL_WaitForGPUFences(presenter->device, true, &fence, 1u);

@@ -2,6 +2,7 @@
 /* Original application-only diagnostics: observe the genuine libc++abi fatal
    message, then preserve the original abort_message path without recovery. */
 #include <cstdarg>
+#include <cstddef>
 #include <cstdio>
 #include <cerrno>
 
@@ -81,6 +82,38 @@ __attribute__((constructor(102))) static void exception_trace_build_marker()
 {
     sc2_ps5_log_stage("SC2 build: exception-trace-20261105-r1");
 }
+
+// Exercise the same native import as the SDK qsort_r adapter. The comparator
+// identifies the context by address and never dereferences any argument.
+extern "C" void qsort_s(void *, std::size_t, std::size_t,
+                        int (*)(const void *, const void *, void *), void *);
+namespace {
+unsigned sort_probe_order;
+
+int observe_sort_context(const void *first, const void *second, void *third)
+{
+    const void *context = &sort_probe_order;
+    if (first == context && second != context && third != context) sort_probe_order |= 1u;
+    else if (first != context && second != context && third == context) sort_probe_order |= 2u;
+    else sort_probe_order |= 4u;
+    return 0;
+}
+
+__attribute__((constructor(104))) void probe_native_sort_abi()
+{
+    const int saved_errno = errno;
+    unsigned elements[] = {2u, 1u};
+    sc2_ps5_log_stage("native-sort-abi enter");
+    qsort_s(elements, 2, sizeof elements[0], observe_sort_context, &sort_probe_order);
+    switch (sort_probe_order) {
+    case 1: sc2_ps5_log_stage("native-sort-abi context-first"); break;
+    case 2: sc2_ps5_log_stage("native-sort-abi context-last"); break;
+    case 0: sc2_ps5_log_stage("native-sort-abi no callback"); break;
+    default: sc2_ps5_log_stage("native-sort-abi inconsistent"); break;
+    }
+    errno = saved_errno;
+}
+} // namespace
 
 // Public patched SDL/RADV weak observation hook; no GPU ownership changes.
 // A bounded first-negative slot survives normal-budget exhaustion and a busy

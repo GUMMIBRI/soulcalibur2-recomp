@@ -1527,8 +1527,12 @@ static uint8_t *gather_vertices(uint32_t first, uint32_t count, uint32_t stride)
         uint32_t base;
         if (buffer == 0u || !recomp_d3d_texture_resolve_cpu_address(*recomp_memory_u32(buffer + 4u), &base))
             recomp_stop(2, "d3d8:gather-stream:%u", gather.part[p].stream);
-        const uint8_t *source = recomp_memory(base + (uint64_t)first * step + gather.part[p].offset,
-            (size_t)(count - 1u) * step + gather.part[p].size);
+        const uint64_t start = base + (uint64_t)first * step + gather.part[p].offset;
+        const uint64_t span = (uint64_t)(count - 1u) * step + gather.part[p].size;
+        if (start >= RECOMP_XBOX_RAM_SIZE || span > RECOMP_XBOX_RAM_SIZE - start)
+            recomp_stop(2, "d3d8:gather-vertex-span:stream=%u:part=%u:first=%u:count=%u:stride=%u:start=%" PRIx64 ":span=%" PRIu64,
+                gather.part[p].stream, p, first, count, step, start, span);
+        const uint8_t *source = recomp_memory((uint32_t)start, (size_t)span);
         for (uint32_t v = 0u; v < count; ++v)
             memcpy(out + (size_t)v * stride + at, source + (size_t)v * step, gather.part[p].size);
         at += gather.part[p].size;
@@ -1990,7 +1994,6 @@ static void submit_draw(uint32_t primitive, uint32_t count, uint32_t vertices,
             indices = sequential;
         }
         for (uint32_t i = 0u; i < count; ++i) sequential[i] = (uint16_t)(sequential[i] - smallest);
-        vertices += smallest * stride;
         largest -= smallest;
     }
     draw->vertex_count = largest + 1u;
@@ -1998,16 +2001,23 @@ static void submit_draw(uint32_t primitive, uint32_t count, uint32_t vertices,
     if (gather.active) {
         /* Declaration streams gathered into FVF order (declaration_fvf). */
         if (gather_first == UINT32_MAX) recomp_stop(2, "d3d8:gather-user-pointer");
-        packed = gather_vertices(gather_first + smallest, draw->vertex_count, layout.stride);
+        const uint64_t first = (uint64_t)gather_first + smallest;
+        if (first > UINT32_MAX)
+            recomp_stop(2, "d3d8:gather-first-overflow:first=%u:min-index=%u", gather_first, smallest);
+        packed = gather_vertices((uint32_t)first, draw->vertex_count, layout.stride);
         draw->vertex_bytes = packed;
         draw->vertex_stride = layout.stride;
         draw->index_bytes = indices;
         draw->index_count = count;
     } else {
+        /* Keep the shared-buffer offset wide until the guest address is checked. */
+        const uint64_t start = (uint64_t)vertices + (uint64_t)smallest * stride;
         const uint32_t bytes = recomp_d3d_draw_vertex_bytes(stride, largest);
         const uint32_t tail = layout.stride > stride ? layout.stride - stride : 0u;
         if (bytes == 0u || bytes > RECOMP_XBOX_RAM_SIZE - tail) recomp_stop(2, "d3d8:draw-vertex-span");
-        draw->vertex_bytes = recomp_memory(vertices, bytes + tail);
+        if (start > UINT32_MAX || (uint64_t)bytes + tail - 1u > UINT32_MAX - start)
+            recomp_stop(2, "d3d8:draw-indexed-vertex-overflow:base=%08x:min=%u:stride=%u", vertices, smallest, stride);
+        draw->vertex_bytes = recomp_memory((uint32_t)start, bytes + tail);
         draw->index_bytes = indices;
         draw->index_count = count;
         draw->vertex_stride = stride;
@@ -2290,7 +2300,9 @@ static void decode_push(uint32_t start, uint32_t end)
         const uint32_t method = header & 0x1ffcu, count = (header >> 18u) & 0x7ffu;
         const bool repeat = (header & 0x40000000u) != 0u;
         if (((header >> 13u) & 7u) != 0u) recomp_stop(2, "d3d8:push-subchannel:%08x", header);
-        if (at + 4u + count * 4u > end) recomp_stop(2, "d3d8:push-overrun:%08x", header);
+        if (1u + count > (end - at) / 4u) recomp_stop(2, "d3d8:push-overrun:%08x", header);
+        if (!repeat && count > METHOD_COUNT - method / 4u)
+            recomp_stop(2, "d3d8:push-method-range:%08x:caller=%08x", header, push_caller);
         for (uint32_t i = 0u; i < count; ++i) {
             const uint32_t target = repeat ? method : method + i * 4u;
             const uint32_t value = *recomp_memory_u32(at + 4u + i * 4u);
@@ -2326,7 +2338,7 @@ static void begin_push(void)
     recomp_d3d8_require_device();
     const uint32_t count = kernel_arg(1u);
     if (push_reserved) recomp_stop(2, "d3d8:push-nested");
-    if ((count + 1u) * 4u > PUSH_BYTES) recomp_stop(2, "d3d8:push-size:%u", count);
+    if (count >= PUSH_BYTES / 4u) recomp_stop(2, "d3d8:push-size:%u", count);
     if (push_block == 0u) {
         push_block = recomp_kernel_allocate_pool(PUSH_BYTES);
         inline_buffer = recomp_kernel_allocate_pool(PUSH_BYTES);
@@ -2341,7 +2353,8 @@ static void begin_push(void)
 static void end_push(void)
 {
     const uint32_t end = kernel_arg(1u);
-    if (!push_reserved || end < push_block || end > push_block + push_reserved * 4u)
+    if (!push_reserved || end < push_block || ((end - push_block) & 3u) != 0u ||
+        end - push_block > push_reserved * 4u)
         recomp_stop(2, "d3d8:push-end:%08x", end);
     decode_push(push_block, end);
     push_reserved = 0u;

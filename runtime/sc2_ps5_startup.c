@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
+#include <sys/stat.h>
 #include <fcntl.h>
 
 #if !defined(SC2_PS5) || !defined(SC2_PS5_INSTALL_ROOT)
@@ -13,20 +14,39 @@
 /* Public kernel import ABI. The SDK supplies the types and open flags;
    these functions bind directly to libkernel, not its libc wrappers. */
 extern int sceKernelOpen(const char *path, int flags, mode_t mode);
+extern int64_t sceKernelRead(int descriptor, void *buffer, size_t length);
 extern int64_t sceKernelWrite(int descriptor, const void *buffer, size_t length);
 extern int sceKernelClose(int descriptor);
 extern int sceKernelMkdir(const char *path, mode_t mode);
+extern int sceKernelFstat(int descriptor, struct stat *status);
+extern int sceKernelFlock(int descriptor, int operation);
+extern int sceKernelRename(const char *from, const char *to);
 extern uint64_t sceKernelGetProcessTimeCounter(void);
+extern pid_t getpid(void); /* Supplied by the application libkernel import. */
 extern const char sc2_ps5_build_id[] __attribute__((weak));
 extern void *__real_malloc(size_t bytes);
 extern void _start(void *parameters, void (*loader_teardown)(void)) __attribute__((noreturn));
 
 static const char sc2_startup_root[] = SC2_PS5_INSTALL_ROOT;
-static const char sc2_startup_path[] = SC2_PS5_INSTALL_ROOT "/startup.log";
 static unsigned sc2_startup_sequence;
 static int sc2_run_descriptor = -1;
-static char sc2_run_path[512];
+static unsigned sc2_normal_bytes, sc2_fault_bytes, sc2_limit_reported;
 static const char sc2_report_directory[] = SC2_PS5_INSTALL_ROOT "/reports";
+static const char sc2_report_lock[] = SC2_PS5_INSTALL_ROOT "/reports/.run-lock";
+static const char sc2_report_next[] = SC2_PS5_INSTALL_ROOT "/reports/.run-next";
+static const char sc2_slot_prefix[] = "SC2 run-slot v2 slot=";
+static const char sc2_limit_marker[] = "SC2 report normal byte limit reached\n";
+
+enum {
+    SC2_RUN_SLOTS = 6,
+    SC2_REPORT_CAP = 2 * 1024 * 1024,
+    SC2_FAULT_CAP = 16 * 1024,
+    SC2_NORMAL_CAP = SC2_REPORT_CAP - SC2_FAULT_CAP - (sizeof sc2_limit_marker - 1),
+    SC2_SLOT_HEADER_BYTES = sizeof "SC2 run-slot v2 slot=0 generation=0000000000000000 run=0000000000000000 pid=00000000\n" - 1,
+    SC2_NATIVE_ENOENT = 0x80020002u,
+    SC2_SLOT_PRESERVED = 1,
+};
+_Static_assert(__atomic_always_lock_free(sizeof(unsigned), 0), "report counters must be lock-free");
 
 static int sc2_prefix(const char *value, const char *prefix)
 {
@@ -59,69 +79,221 @@ static int sc2_root_allowed(void)
         !(component == 2 && root[i - 1] == '.' && root[i - 2] == '.');
 }
 
-/* Never overwrite a previous run. A native counter plus O_EXCL resolves
-   collisions even if the counter resets across process launches. All output
-   stays inside the compiled app folder. No libc/heap or directory listing. */
+/* This is used only while writing an unpublished header on the entry thread. */
 static int sc2_write_all(int fd, const char *data, size_t size)
 {
     size_t at = 0;
     while (at < size) {
         const int64_t wrote = sceKernelWrite(fd, data + at, size - at);
-        if (wrote <= 0 || (uint64_t)wrote > size - at) return 0;
+        if (wrote < 0) return (int)wrote;
+        if (!wrote || (uint64_t)wrote > size - at) return 1;
         at += (size_t)wrote;
     }
-    return 1;
+    return 0;
 }
 static size_t sc2_append_text(char *out, size_t at, const char *text)
 {
-    while (*text && at + 1 < sizeof sc2_run_path) out[at++] = *text++;
+    while (*text && at + 1 < 512u) out[at++] = *text++;
     out[at] = 0;
     return at;
 }
 static size_t sc2_append_hex(char *out, size_t at, uint64_t value, unsigned digits)
 {
-    while (digits && at + 1 < sizeof sc2_run_path) {
+    while (digits && at + 1 < 512u) {
         --digits;
         out[at++] = "0123456789abcdef"[(value >> (digits * 4)) & 15];
     }
     out[at] = 0;
     return at;
 }
-static int sc2_begin_run_report(void)
+static void sc2_slot_path(char *path, unsigned slot)
 {
-    int directory;
-    unsigned attempt;
-    const uint64_t counter = sceKernelGetProcessTimeCounter();
-    if (!sc2_root_allowed()) return 0;
-    /* A failed mkdir is not interpreted as success: prove the directory. */
-    (void)sceKernelMkdir(sc2_report_directory, (mode_t)0700);
-    directory = sceKernelOpen(sc2_report_directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0);
-    if (directory < 0) return 0;
-    if (sceKernelClose(directory) < 0) return 0;
-    for (attempt = 0; attempt < 256; ++attempt) {
-        size_t at = sc2_append_text(sc2_run_path, 0, sc2_report_directory);
-        at = sc2_append_text(sc2_run_path, at, "/run-");
-        at = sc2_append_hex(sc2_run_path, at, counter, 16);
-        at = sc2_append_text(sc2_run_path, at, "-");
-        at = sc2_append_hex(sc2_run_path, at, attempt, 2);
-        (void)sc2_append_text(sc2_run_path, at, ".log");
-        sc2_run_descriptor = sceKernelOpen(sc2_run_path,
-            O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_NOFOLLOW, (mode_t)0600);
-        if (sc2_run_descriptor >= 0) {
-            static const char header[] = "SC2 per-run report v1; end without shutdown marker is not a diagnosed cause\n";
-            if (!sc2_write_all(sc2_run_descriptor, header, sizeof header - 1)) {
-                (void)sceKernelClose(sc2_run_descriptor);
-                sc2_run_descriptor = -1;
-                sc2_run_path[0] = 0;
-                return 0;
-            }
-            return 1;
-        }
-        /* Only an actual native EEXIST warrants trying another fresh name. */
-        if ((uint32_t)sc2_run_descriptor != 0x80020011u) break;
+    size_t at = sc2_append_text(path, 0, sc2_report_directory);
+    at = sc2_append_text(path, at, "/slot-");
+    at = sc2_append_hex(path, at, slot, 1);
+    (void)sc2_append_text(path, at, ".log");
+}
+
+static int sc2_file_status(int fd)
+{
+    struct stat status;
+    const int result = sceKernelFstat(fd, &status);
+    if (result != 0) return result;
+    /* USB can report a zero link count for a regular file. A staging file
+       is always exclusively created, so this check never permits truncation. */
+    if (!S_ISREG(status.st_mode) || status.st_nlink > 1) {
+        const uint32_t metadata = ((uint32_t)status.st_mode << 16) | status.st_nlink;
+        return metadata ? (int)metadata : 1;
     }
-    sc2_run_descriptor = -1;
-    sc2_run_path[0] = 0;
+    return 0;
+}
+
+static int sc2_read_hex(const char *text, unsigned digits, uint64_t *value)
+{
+    *value = 0;
+    for (unsigned i = 0; i < digits; ++i) {
+        const char ch = text[i];
+        unsigned nibble;
+        if (ch >= '0' && ch <= '9') nibble = (unsigned)(ch - '0');
+        else if (ch >= 'a' && ch <= 'f') nibble = (unsigned)(ch - 'a') + 10u;
+        else return 0;
+        *value = (*value << 4) | nibble;
+    }
+    return 1;
+}
+
+static int sc2_read_slot(unsigned slot, uint64_t *generation)
+{
+    char path[512], header[SC2_SLOT_HEADER_BYTES];
+    sc2_slot_path(path, slot);
+    const int fd = sceKernelOpen(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0);
+    *generation = 0;
+    if ((uint32_t)fd == SC2_NATIVE_ENOENT) return 0;
+    if (fd < 0) return fd;
+    size_t at = 0;
+    int status = sc2_file_status(fd);
+    if (!status) {
+        while (at < sizeof header) {
+            const int64_t n = sceKernelRead(fd, header + at, sizeof header - at);
+            if (n < 0) { status = (int)n; break; }
+            if (!n || (uint64_t)n > sizeof header - at) break;
+            at += (size_t)n;
+        }
+    }
+    (void)sceKernelClose(fd);
+    if (status) return status;
+    if (at != sizeof header || !sc2_prefix(header, sc2_slot_prefix)) return SC2_SLOT_PRESERVED;
+    const char *field = header + sizeof sc2_slot_prefix - 1;
+    if (*field++ != (char)('0' + slot) || !sc2_prefix(field, " generation=")) return SC2_SLOT_PRESERVED;
+    field += sizeof " generation=" - 1;
+    if (!sc2_read_hex(field, 16, generation) || !*generation) return SC2_SLOT_PRESERVED;
+    field += 16;
+    uint64_t identity;
+    if (!sc2_prefix(field, " run=")) return SC2_SLOT_PRESERVED;
+    field += sizeof " run=" - 1;
+    if (!sc2_read_hex(field, 16, &identity)) return SC2_SLOT_PRESERVED;
+    field += 16;
+    if (!sc2_prefix(field, " pid=")) return SC2_SLOT_PRESERVED;
+    field += sizeof " pid=" - 1;
+    return sc2_read_hex(field, 8, &identity) && field[8] == '\n' ? 0 : SC2_SLOT_PRESERVED;
+}
+
+static size_t sc2_report_header(char *header, unsigned slot, uint64_t generation,
+                                const char *issue, int status)
+{
+    const pid_t pid = getpid();
+    size_t at = sc2_append_text(header, 0, sc2_slot_prefix);
+    at = sc2_append_hex(header, at, slot, 1);
+    at = sc2_append_text(header, at, " generation=");
+    at = sc2_append_hex(header, at, generation, 16);
+    at = sc2_append_text(header, at, " run=");
+    at = sc2_append_hex(header, at, sceKernelGetProcessTimeCounter(), 16);
+    at = sc2_append_text(header, at, " pid=");
+    at = sc2_append_hex(header, at, pid > 0 ? (uint32_t)pid : 0u, 8);
+    at = sc2_append_text(header, at, "\n1 application entry before CRT\n2 ");
+    at = sc2_append_text(header, at, sc2_ps5_build_id ? sc2_ps5_build_id : "SC2 build-id: legacy/unembedded");
+    at = sc2_append_text(header, at, "\n");
+    if (issue) {
+        at = sc2_append_text(header, at, "3 report-init: exclusive fallback; step=");
+        at = sc2_append_text(header, at, issue);
+        at = sc2_append_text(header, at, " status=0x");
+        at = sc2_append_hex(header, at, (uint32_t)status, 8);
+        at = sc2_append_text(header, at, "\n");
+    }
+    return at;
+}
+
+static void sc2_report_ready(int fd, size_t at, unsigned sequence)
+{
+    sc2_run_descriptor = fd;
+    sc2_normal_bytes = (unsigned)at;
+    sc2_startup_sequence = sequence;
+}
+
+/* O_EXCL also protects a free slot from a concurrently starting fallback.
+   Only replace an occupied, recognized slot while holding the process lock. */
+static const char *sc2_open_rotating_report(int *status)
+{
+    const int lock = sceKernelOpen(sc2_report_lock, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK, (mode_t)0600);
+    if (lock < 0) { *status = lock; return "lock-open"; }
+    const char *step = "lock-stat-mode-links";
+    int fd = -1;
+    if ((*status = sc2_file_status(lock)) != 0) goto failed;
+    step = "lock-flock";
+    if ((*status = sceKernelFlock(lock, LOCK_EX | LOCK_NB)) != 0) goto failed;
+
+    unsigned oldest_slot = 0;
+    uint64_t oldest = UINT64_MAX, newest = 0;
+    step = "slot-scan";
+    for (unsigned slot = 0; slot < SC2_RUN_SLOTS; ++slot) {
+        uint64_t generation;
+        *status = sc2_read_slot(slot, &generation);
+        if (*status == SC2_SLOT_PRESERVED) continue;
+        if (*status != 0) goto failed;
+        if (generation < oldest) { oldest_slot = slot; oldest = generation; }
+        if (generation > newest) newest = generation;
+    }
+    if (newest == UINT64_MAX) { step = "generation-limit"; goto failed; }
+    if (oldest == UINT64_MAX) { step = "no-reusable-slot"; goto failed; }
+
+    char path[512], header[512];
+    sc2_slot_path(path, oldest_slot);
+    const size_t at = sc2_report_header(header, oldest_slot, newest + 1, NULL, 0);
+    const int flags = O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_NOFOLLOW;
+    step = oldest ? "stage-create" : "slot-create";
+    fd = sceKernelOpen(oldest ? sc2_report_next : path, flags, (mode_t)0600);
+    if (fd < 0) { *status = fd; goto failed; }
+    if (oldest) {
+        step = "stage-stat-mode-links";
+        if ((*status = sc2_file_status(fd)) != 0) goto failed;
+    }
+    step = "header-write";
+    if ((*status = sc2_write_all(fd, header, at)) != 0) goto failed;
+    if (oldest) {
+        step = "slot-rename";
+        if ((*status = sceKernelRename(sc2_report_next, path)) != 0) goto failed;
+    }
+    sc2_report_ready(fd, at, 2u);
+    return NULL;
+
+failed:
+    if (fd >= 0) (void)sceKernelClose(fd);
+    (void)sceKernelClose(lock);
+    return step;
+}
+
+static void sc2_begin_run_report(void)
+{
+    if (!sc2_root_allowed()) return;
+    (void)sceKernelMkdir(sc2_report_directory, (mode_t)0700);
+    const int directory = sceKernelOpen(sc2_report_directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0);
+    if (directory < 0 || sceKernelClose(directory) < 0) return;
+
+    int status = 0;
+    const char *step = sc2_open_rotating_report(&status);
+    if (!step) return;
+
+    /* The legacy logger proved this creation path on USB. Generation zero
+       marks a fallback slot that must be archived before it can be reclaimed. */
+    for (unsigned slot = 0; slot < SC2_RUN_SLOTS; ++slot) {
+        char path[512], header[512];
+        sc2_slot_path(path, slot);
+        const size_t at = sc2_report_header(header, slot, 0, step, status);
+        const int fd = sceKernelOpen(path, O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_NOFOLLOW, (mode_t)0600);
+        if (fd < 0) continue;
+        if (!sc2_write_all(fd, header, at)) sc2_report_ready(fd, at, 3u);
+        else (void)sceKernelClose(fd);
+        return;
+    }
+}
+
+static int sc2_reserve(unsigned *used, unsigned limit, unsigned bytes)
+{
+    unsigned previous = __atomic_load_n(used, __ATOMIC_RELAXED);
+    while (bytes <= limit - previous) {
+        if (__atomic_compare_exchange_n(used, &previous, previous + bytes, 1,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return 1;
+    }
     return 0;
 }
 
@@ -133,8 +305,7 @@ __attribute__((visibility("default"))) void sc2_ps5_log_stage(const char *stage)
     char digits[10];
     size_t used = 0, digit_count = 0, i;
     unsigned sequence;
-    int fd;
-    if (!sc2_root_allowed()) return;
+    if (sc2_run_descriptor < 0) return;
     if (!stage) stage = "(null stage)";
     sequence = __atomic_add_fetch(&sc2_startup_sequence, 1u, __ATOMIC_RELAXED);
     do { digits[digit_count++] = (char)('0' + sequence % 10u); sequence /= 10u; } while (sequence);
@@ -143,19 +314,10 @@ __attribute__((visibility("default"))) void sc2_ps5_log_stage(const char *stage)
     for (i = 0; i < 512 && stage[i]; ++i)
         record[used++] = stage[i] == '\n' || stage[i] == '\r' ? ' ' : stage[i];
     record[used++] = '\n';
-    /* Keep startup.log as a small per-run index once the dedicated sink
-       works. Avoid duplicate per-frame disk opens/writes while testing. A
-       failed report write still falls through to the legacy fallback. */
-    if (sc2_run_descriptor >= 0 && sc2_write_all(sc2_run_descriptor, record, used) &&
-        __atomic_load_n(&sc2_startup_sequence, __ATOMIC_RELAXED) > 8u) return;
-    fd = sceKernelOpen(sc2_startup_path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, (mode_t)0600);
-    if (fd < 0) return;
-    for (i = 0; i < used;) {
-        const int64_t done = sceKernelWrite(fd, record + i, used - i);
-        if (done <= 0 || (uint64_t)done > used - i) break;
-        i += (size_t)done;
-    }
-    (void)sceKernelClose(fd);
+    if (sc2_reserve(&sc2_normal_bytes, SC2_NORMAL_CAP, (unsigned)used))
+        (void)sceKernelWrite(sc2_run_descriptor, record, used);
+    else if (!__atomic_exchange_n(&sc2_limit_reported, 1u, __ATOMIC_RELAXED))
+        (void)sceKernelWrite(sc2_run_descriptor, sc2_limit_marker, sizeof sc2_limit_marker - 1);
 }
 
 /* Fault handling uses only this preopened sink. No open, allocation,
@@ -175,7 +337,8 @@ void sc2_ps5_write_fault_line(const char *text, size_t length)
     for (at = 0; at < length; ++at)
         line[used++] = text[at] == '\n' || text[at] == '\r' ? ' ' : text[at];
     line[used++] = '\n';
-    sc2_write_all(sc2_run_descriptor, line, used);
+    if (sc2_reserve(&sc2_fault_bytes, SC2_FAULT_CAP, (unsigned)used))
+        (void)sceKernelWrite(sc2_run_descriptor, line, used);
 }
 
 /* Record pointer values only. Never read instructions in PS5 execute-only
@@ -213,10 +376,7 @@ void catchReturnFromMain(int status)
 __attribute__((noreturn, visibility("default")))
 void sc2_ps5_start(void *parameters, void (*loader_teardown)(void))
 {
-    const int per_run = sc2_begin_run_report();
-    sc2_ps5_log_stage("application entry before CRT");
-    sc2_ps5_log_stage(per_run ? sc2_run_path : "per-run report unavailable; startup.log fallback active");
-    sc2_ps5_log_stage(sc2_ps5_build_id ? sc2_ps5_build_id : "SC2 build-id: legacy/unembedded");
+    sc2_begin_run_report();
     sc2_ps5_log_address("anchor app entry", (uintptr_t)&sc2_ps5_start);
     sc2_ps5_log_address("anchor libkernel open", (uintptr_t)&sceKernelOpen);
     sc2_ps5_log_address("anchor libc malloc", (uintptr_t)&__real_malloc);

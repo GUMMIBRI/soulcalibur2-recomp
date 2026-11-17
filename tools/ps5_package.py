@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Stage a private two-folder SC2 package from real executable and owned assets.
+"""Stage an app-contained SC2 skeleton, or explicitly stage private owned assets.
 
 This performs no console upload, save migration, boot-metadata generation or
-playability validation. It refuses an existing output and missing game input.
+playability validation. It refuses an existing output. The default skeleton
+contains no game data; the explicit private-owned mode requires game input.
 """
 import argparse
 import hashlib
@@ -298,6 +299,65 @@ def package(args):
     if any(part in (".", "..") for part in args.console_eboot_dir.split("/")):
         raise ValueError("console eboot directory may not contain dot path components")
     executable, metadata, finalization = finalized_app(receipt_path, args.eboot)
+    if args.package_kind == "skeleton":
+        if any(value is not None for value in (args.disc, args.disc_mode, args.guests,
+                args.guests_receipt, args.asset_mode, args.textures, args.textures_gamecube,
+                args.textures_ps2, args.textures_spawn, args.shader_cache)):
+            raise ValueError("skeleton accepts no private asset options; select private-owned explicitly")
+        app = Path("Soulcalibur II")
+        assets = app / "soulcalibur2"
+        sources = [receipt_path, executable, *(source for source, _ in metadata)]
+        for source in sources:
+            if output == source or output.is_relative_to(source) or source.is_relative_to(output):
+                raise ValueError("output must not overlap any source input")
+        copies = [(executable, app / "eboot.bin"), *((source, app / relative) for source, relative in metadata)]
+        names = [relative.as_posix().casefold() for _, relative in copies]
+        reserved = ((app / "README.txt").as_posix().casefold(), assets.as_posix().casefold())
+        if (len(names) != len(set(names)) or reserved[0] in names or
+                any(name == reserved[1] or name.startswith(reserved[1] + "/") for name in names)):
+            raise ValueError("case-insensitive destination collision")
+        output.mkdir(parents=True, exist_ok=False)
+        layout = create_layout(output / assets)
+        (output / assets / "shader-cache").mkdir()
+        manifest = []
+        for source, relative in copies:
+            destination = output / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            sha = stage_file(source, destination, False)
+            manifest.append(dict(path=relative.as_posix(), bytes=destination.stat().st_size, sha256=sha, storage="copy"))
+        readme = output / app / "README.txt"
+        readme.write_text(
+            "PRIVATE staging: redistribution rights for all executable, icon and loader files must be reviewed before sharing.\n"
+            "Copy the entire Soulcalibur II folder into homebrew.\n"
+            "Supply your own supported Xbox game data in Soulcalibur II/soulcalibur2/game files/: "
+            "Default.xbe, root.olk, movie.afs and bgm.afs, or one supported Xbox ISO.\n"
+            "Game data is not included. The game cannot start without it.\n"
+            "Optional textures and shader-cache are separate; empty folders do not enable enhancements.\n"
+            "Existing saves and settings are not imported or changed by this package. "
+            "soulcalibur2/saves is manual import/export staging, not the active save location.\n"
+            "maps and characters are reserved and do not load custom content.\n"
+            "Other configured and legacy data locations remain supported by the runtime.\n"
+            "This package has not been tested merely by creating it.\n", encoding="utf-8")
+        for path in [readme, *(Path(note) for note in layout["created_notes"])]:
+            manifest.append(dict(path=path.relative_to(output).as_posix(), bytes=path.stat().st_size,
+                                 sha256=digest(path), storage="generated-note"))
+        finalized_app(receipt_path, executable)
+        value = dict(format="SC2-APP-SKELETON-1", distribution="private staging; rights review required",
+                     build_identity=finalization.get("build_identity"),
+                     files=manifest, application_relative_dir=app.as_posix(),
+                     asset_relative_dir=assets.as_posix(),
+                     user_supplied_game_data=True, original_game_data_included=False,
+                     resolver_evidence="runtime/sc2_ps5.h", uploaded=False,
+                     console_executed=False, playability_verified=False)
+        (output / "PACKAGE-MANIFEST.json").write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+        print(f"Staged app-contained skeleton under {output / app}; no game data, upload or save changes.")
+        return value
+    if args.disc is None:
+        raise ValueError("private-owned packaging requires --disc")
+    args.disc_mode = args.disc_mode or "extracted"
+    args.asset_mode = args.asset_mode or "hardlink"
+    args.guests = args.guests or PRIVATE / "ps5-guests/guests.olk"
+    args.guests_receipt = args.guests_receipt or PRIVATE / "ps5-guests/CONVERSION-RECEIPT.json"
     disc = disc_plan(args.disc)
     if args.disc_mode == "iso" and disc["source"].is_dir():
         raise ValueError("ISO mode requires an Xbox ISO, not an extracted folder")
@@ -409,13 +469,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--finalization", type=Path, required=True, help="successful application FINALIZATION.json")
     parser.add_argument("--eboot", type=Path, help="optional exact recorded finalized eboot.bin; never a raw ELF")
-    parser.add_argument("--disc", type=Path, required=True, help="owned supported USA Xbox ISO or extracted folder")
-    parser.add_argument("--disc-mode", choices=("extracted", "iso"), default="extracted")
-    parser.add_argument("--guests", type=Path, default=PRIVATE / "ps5-guests/guests.olk")
-    parser.add_argument("--guests-receipt", type=Path, default=PRIVATE / "ps5-guests/CONVERSION-RECEIPT.json")
+    parser.add_argument("--package-kind", choices=("skeleton", "private-owned"), default="skeleton",
+                        help="empty app-contained data skeleton (default), or legacy private owned-data staging")
+    parser.add_argument("--disc", type=Path, help="owned supported USA Xbox ISO or extracted folder; private-owned only")
+    parser.add_argument("--disc-mode", choices=("extracted", "iso"), help="private-owned only; defaults to extracted")
+    parser.add_argument("--guests", type=Path, help="private-owned converted roster")
+    parser.add_argument("--guests-receipt", type=Path, help="private-owned roster receipt")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--console-eboot-dir", default="/mnt/usb0/homebrew/Soulcalibur II")
-    parser.add_argument("--asset-mode", choices=("hardlink", "copy"), default="hardlink")
+    parser.add_argument("--asset-mode", choices=("hardlink", "copy"), help="private-owned only; defaults to hardlink")
     parser.add_argument("--textures", type=Path, help="legacy already-converted GameCube texture input")
     parser.add_argument("--textures-gamecube", type=Path)
     parser.add_argument("--textures-ps2", type=Path)

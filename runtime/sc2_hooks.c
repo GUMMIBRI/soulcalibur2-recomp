@@ -138,6 +138,10 @@ uint32_t sc2_scene_switches;
 int sc2_movie_skip;
 
 #if defined(SC2_PS5)
+extern void sub_00058F60(void);
+extern void sub_0002CBC0(void);
+extern void sub_0002CD00(void);
+extern void sub_00024720(void);
 extern void sc2_ps5_log_stage(const char *stage) __attribute__((weak));
 static unsigned sc2_scene_probe_count, sc2_cursor_probe_count;
 /* Diagnostic epoch includes cursor transitions; it is NOT the game's scene
@@ -184,6 +188,171 @@ static void sc2_hook_probe(const char *phase, uint32_t function, uint32_t guest_
     const RecompRegisters saved = recomp_runtime.registers;
     sc2_ps5_log_stage(line);
     recomp_runtime.registers = saved;
+}
+
+static void arena_probe(const char *event, uint32_t task)
+{
+    if (sc2_ps5_log_stage == NULL) return;
+    char line[192], *out = line;
+    out = sc2_probe_text(out, "guest-arena "); out = sc2_probe_text(out, event);
+    out = sc2_probe_text(out, " scene="); out = sc2_probe_hex(out, *recomp_memory_u32(0x00398700u));
+    out = sc2_probe_text(out, " task="); out = sc2_probe_hex(out, task);
+    out = sc2_probe_text(out, " phase=");
+    out = sc2_probe_hex(out, *(const uint16_t *)recomp_memory(0x00398780u, 2u));
+    out = sc2_probe_text(out, " archive-ready=");
+    out = sc2_probe_hex(out, *recomp_memory_u32(0x0039878cu) != 0u);
+    *out = 0;
+    const RecompRegisters saved = recomp_runtime.registers;
+    sc2_ps5_log_stage(line);
+    recomp_runtime.registers = saved;
+}
+
+/* The STAGE parent polls archive loading and model setup from its update. */
+static void arena_update(void)
+{
+    static uint32_t last_task;
+    static uint16_t last_phase;
+    static unsigned samples;
+    const uint32_t scene = *recomp_memory_u32(0x00398700u);
+    const uint32_t task = *recomp_memory_u32(0x0038e588u);
+    if (samples >= 24u || (scene != 7u && scene != 10u) ||
+        !task || task != *recomp_memory_u32(0x00398794u)) {
+        sub_00058F60();
+        return;
+    }
+    const uint16_t phase = *(const uint16_t *)recomp_memory(0x00398780u, 2u);
+    const bool sample = task != last_task || phase != last_phase;
+    if (sample) {
+        ++samples;
+        last_task = task;
+        last_phase = phase;
+        arena_probe("load-enter", task);
+    }
+    sub_00058F60();
+    if (samples < 24u && (sample || phase != *(const uint16_t *)recomp_memory(0x00398780u, 2u))) {
+        ++samples;
+        arena_probe("load-return", task);
+    }
+}
+
+static _Thread_local bool arena_draw_active;
+
+int sc2_ps5_diag_arena_draw_active(void)
+{
+    return arena_draw_active;
+}
+
+/* A matching visible STG_MDL callback is distinct from a generic present. */
+static void arena_draw(void)
+{
+    static bool reported;
+    const uint32_t esp = recomp_runtime.registers.esp;
+    if (*recomp_memory_u32(esp) == 0x000156e4u &&
+        *recomp_memory_u32(0x00398700u) == 7u) {
+        const uint32_t task = *recomp_memory_u32(esp + 4u);
+        if (task != 0u && task == *recomp_memory_u32(0x00398798u) &&
+            *recomp_memory(task + 0x67u, 1u) != 0u &&
+            *recomp_memory_u32(task + 0x5cu) != 0u) {
+            const bool report = !reported;
+            reported = true;
+            if (report) arena_probe("draw-enter", task);
+            sub_0002CBC0();
+            if (report) arena_probe("draw-return", task);
+            return;
+        }
+    }
+    sub_0002CBC0();
+}
+
+static _Thread_local uint32_t fighter_draw_scene;
+
+uint32_t sc2_ps5_diag_fighter_draw_scene(void)
+{
+    return fighter_draw_scene;
+}
+
+/* Observe the original body path without changing its visibility checks. */
+static void fighter_draw(void)
+{
+    static unsigned samples[2];
+    const uint32_t esp = recomp_runtime.registers.esp;
+    const uint32_t scene = *recomp_memory_u32(0x00398700u);
+    if ((scene == 10u || scene == 7u) && samples[scene == 7u] < 4u &&
+        *recomp_memory_u32(esp) == 0x000156e4u) {
+        const uint32_t task = *recomp_memory_u32(esp + 4u);
+        if (task && (task == *recomp_memory_u32(0x0039922cu) || task == *recomp_memory_u32(0x003aa08cu)) &&
+            *recomp_memory(task + 0x67u, 1u) != 0u && *recomp_memory_u32(task + 0x5cu) != 0u) {
+            ++samples[scene == 7u];
+            sc2_hook_probe("fighter-body-enter", 0x0002cd00u, 0x000156e4u, task, scene, 0u);
+            sub_0002CD00();
+            sc2_hook_probe("fighter-body-return", 0x0002cd00u, 0x000156e4u, task, scene, 0u);
+            return;
+        }
+    }
+    sub_0002CD00();
+}
+
+static bool task_uses_model(uint32_t task_slot, uint32_t model)
+{
+    const uint32_t task = *recomp_memory_u32(task_slot);
+    const uint8_t *fields = task ? recomp_memory_ram(task, 0x54u) : NULL;
+    if (!fields) return false;
+    uint32_t task_model;
+    memcpy(&task_model, fields + 0x50u, sizeof task_model);
+    return task_model == model;
+}
+
+/* The callbacks above append model entries. The normal list pass later
+   submits each mesh at 0x24ED5, with ESI still pointing to its model entry. */
+static void model_mesh_draw(void)
+{
+    const uint32_t esp = recomp_runtime.registers.esp;
+    const uint32_t caller = *recomp_memory_u32(esp);
+    if (caller == 0x00024f59u) {
+        static bool reported_sorted[2];
+        const uint32_t scene = *recomp_memory_u32(0x00398700u);
+        if ((scene == 10u || scene == 7u) && !reported_sorted[scene == 7u]) {
+            reported_sorted[scene == 7u] = true;
+            const uint32_t mesh = *recomp_memory_u32(esp + 4u);
+            sc2_hook_probe("sorted-model-mesh-enter", 0x00024720u, caller, mesh, scene, 0u);
+            sub_00024720();
+            sc2_hook_probe("sorted-model-mesh-return", 0x00024720u, caller, mesh, scene, 0u);
+            return;
+        }
+    }
+    if (caller == 0x00024ed5u) {
+        const uint32_t scene = *recomp_memory_u32(0x00398700u);
+        const uint32_t entry = recomp_runtime.registers.esi;
+        const uint8_t *record = recomp_memory_ram(entry, 8u);
+        if (record && (scene == 10u || scene == 7u)) {
+            uint32_t model;
+            memcpy(&model, record, sizeof model);
+            const bool fighter = model && (task_uses_model(0x0039922cu, model) ||
+                                           task_uses_model(0x003aa08cu, model));
+            const bool arena = model && scene == 7u && !fighter && task_uses_model(0x00398798u, model);
+            if (fighter || arena) {
+                static bool reported_fighter[2], reported_arena;
+                bool *reported = fighter ? &reported_fighter[scene == 7u] : &reported_arena;
+                const bool trace = !*reported;
+                if (trace) {
+                    *reported = true;
+                    sc2_hook_probe(fighter ? "fighter-model-mesh-enter" : "arena-model-mesh-enter",
+                                   0x00024720u, 0x00024ed5u, model, scene, 0u);
+                }
+                const uint32_t previous_fighter = fighter_draw_scene;
+                const bool previous_arena = arena_draw_active;
+                fighter_draw_scene = fighter ? scene : 0u;
+                arena_draw_active = arena;
+                sub_00024720();
+                fighter_draw_scene = previous_fighter;
+                arena_draw_active = previous_arena;
+                if (trace) sc2_hook_probe(fighter ? "fighter-model-mesh-return" : "arena-model-mesh-return",
+                                          0x00024720u, caller, model, scene, 0u);
+                return;
+            }
+        }
+    }
+    sub_00024720();
 }
 #endif
 
@@ -658,6 +827,12 @@ RecompFunction recomp_sc2_hooks_lookup_manual(uint32_t address)
     case 0x00044360u: return weapon_bones_set;
     case 0x0003bed0u: return fight_setup;
     case 0x000502a0u: return scene_switch;
+#if defined(SC2_PS5)
+    case 0x00058f60u: return arena_update;
+    case 0x0002cbc0u: return arena_draw;
+    case 0x0002cd00u: return fighter_draw;
+    case 0x00024720u: return model_mesh_draw;
+#endif
     case 0x0002abc0u: return sprite_draw;
     case 0x0006a190u: return cell_place;
     case 0x0006b000u: return cursor_move;
