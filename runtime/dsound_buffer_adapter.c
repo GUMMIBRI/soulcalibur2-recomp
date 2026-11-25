@@ -429,6 +429,12 @@ static void pump(Buffer *buffer, uint64_t now)
             RECOMP_HRTF_RATE, 3u, 32u, buffer->volume);
         done += piece;
     }
+#if defined(SC2_PS5)
+    /* Mark natural completion after the last submission so SDL can release
+       its resampler tail. An already expired window returned without audio. */
+    if (buffer->format == 0x69u && !buffer->model.playing)
+        recomp_audio_output_finish_ps5_effect(slot);
+#endif
     if (!recomp_audio_output_ready()) recomp_stop(2, "dsound:audio-output-failed");
 }
 

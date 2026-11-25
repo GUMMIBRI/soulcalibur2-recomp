@@ -14,6 +14,7 @@
 
 enum { BANK = 0x200000, BANK_STRIDE = 0x20000, VOICES = 4 };
 static unsigned submissions[VOICES];
+static unsigned finishes[VOICES];
 static unsigned effect_calls;
 static int baseline;
 
@@ -39,10 +40,17 @@ void recomp_audio_output_submit_ps5_effect(uint32_t slot, const uint8_t *pcm, ui
     recomp_audio_output_submit(slot, pcm, bytes, rate, channels, bits, volume);
 }
 
+void recomp_audio_output_finish_ps5_effect(uint32_t slot)
+{
+    CHECK(slot < VOICES && submissions[slot]);
+    ++finishes[slot];
+}
+
 static void begin(unsigned channels)
 {
     fixture(0x69, (uint16_t)channels, 0);
     memset(submissions, 0, sizeof submissions);
+    memset(finishes, 0, sizeof finishes);
     effect_calls = 0;
 }
 
@@ -97,6 +105,7 @@ static void four_effects(void)
         if (!baseline) expect_pcm(i, 1, 105, 23);
         CHECK(status_of(handles[i]) == 0);
         CHECK(submissions[i] == (baseline ? 0u : 1u));
+        CHECK(finishes[i] == (baseline ? 0u : 1u));
     }
     CHECK(output_calls == (baseline ? 0u : VOICES));
     CHECK(effect_calls == (baseline ? 0u : VOICES));
@@ -148,6 +157,74 @@ static void recorded_voice_shape(void)
     expect_pcm(0, 1, 341, 1);
 }
 
+static void natural_end(void)
+{
+    begin(1);
+    uint32_t h = start(0, 1, 1, 1000, RECOMP_DSOUND_PLAY_FROMSTART);
+    now = 158;  /* Only frames 58 through 63 are in the service window. */
+    CHECK(status_of(h) == 0);
+    if (!baseline) expect_pcm(0, 1, 58, 6);
+    CHECK(finishes[0] == (baseline ? 0u : 1u));
+    CHECK(status_of(h) == 0);
+    CHECK(CALL(0x161df1, h) == 0);
+    CHECK(finishes[0] == (baseline ? 0u : 1u));
+
+    begin(1);
+    h = start(0, 1, 1, 1000, 0);
+    now = 164;  /* The last frame ended before any recoverable data. */
+    CHECK(status_of(h) == 0 && !submissions[0] && !finishes[0]);
+
+    begin(1);
+    h = start(0, 1, 1, 1000, 0);
+    now = 10;
+    CHECK(status_of(h) == 1 && submissions[0] == 1 && !finishes[0]);
+    CHECK(CALL(0x161df1, h) == 0);
+    CHECK(status_of(h) == 0 && !finishes[0]);
+
+    begin(1);
+    h = start(0, 1, 1, 1000, 0);
+    for (unsigned i = 0; i < 4; ++i) {
+        now += 10;
+        CHECK(CALL(0x161dcd, h, 0, 0, RECOMP_DSOUND_PLAY_FROMSTART) == 0);
+        CHECK(status_of(h) == 1 && !finishes[0]);
+    }
+    now += 64;
+    CHECK(status_of(h) == 0 && finishes[0] == (baseline ? 0u : 1u));
+    CHECK(CALL(0x161dcd, h, 0, 0, RECOMP_DSOUND_PLAY_FROMSTART) == 0);
+    now += 64;
+    CHECK(status_of(h) == 0 && finishes[0] == (baseline ? 0u : 2u));
+}
+
+static void bounded_loop(void)
+{
+    begin(1);
+    uint32_t h = start(0, 1, 8, 1000, RECOMP_DSOUND_PLAY_LOOPING);
+    /* Source blocks [1,3) loop. A seek to block 7 normalizes to block 1. */
+    CHECK(CALL(0x161e2d, h, 36, 72) == 0);
+    CHECK(CALL(0x161e89, h, 7 * 36) == 0);
+    CHECK(status_of(h) == 5 && submissions[0] == 0);
+    now = 1;
+    CHECK(status_of(h) == 5);
+    expect_pcm(0, 1, 64, 1);
+    now = 100;
+    recomp_dsound_buffers_pump();
+    expect_pcm(0, 1, 65, 99);
+    now = 180;
+    recomp_dsound_buffers_pump();
+    CHECK(output.bytes == 80 * 2);
+    for (unsigned i = 0; i < 80; ++i) {
+        int16_t value;
+        memcpy(&value, output.pcm + i * 2, sizeof value);
+        CHECK(value == predictor(0, i < 28 ? 2 : 1, 0));
+    }
+    CHECK(!finishes[0]);
+    CHECK(CALL(0x161e09, h, 0, 0, 2) == 0);  /* Release the loop into the tail. */
+    now = 260;
+    CHECK(status_of(h) == 1);
+    expect_pcm(0, 1, 116, 80);
+    CHECK(!finishes[0]);
+}
+
 static void streaming_and_maximum(void)
 {
     begin(1);
@@ -187,10 +264,12 @@ int main(int argc, char **argv)
     four_effects();
     boundaries_and_replay();
     recorded_voice_shape();
+    natural_end();
+    bounded_loop();
     streaming_and_maximum();
     recomp_dsound_buffers_reset();
     CHECK(allocated == freed);
-    printf("PASS %s: 205ms/128ms four-voice case: %s; recorded 1259Hz/18432-byte voice shape, cursor/restart, loop, PCM and 200kHz stereo bounds\n",
-           baseline ? "installed" : "candidate", baseline ? "0 samples" : "4 x 23 verified nonzero frames");
+    printf("PASS %s: 205ms/128ms four-voice case: %s; 1259Hz voice shape, natural end, explicit stop, loop region, PCM and 200kHz stereo bounds\n",
+           baseline ? "legacy behavior" : "PS5 behavior", baseline ? "0 samples" : "4 x 23 verified nonzero frames");
     return 0;
 }

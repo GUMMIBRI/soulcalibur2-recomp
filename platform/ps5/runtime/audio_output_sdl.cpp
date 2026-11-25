@@ -768,4 +768,13 @@ extern "C" void recomp_audio_output_submit_ps5_effect(
     submitAudio(slot, pcm, bytes, sample_rate, channels, bits_per_sample,
         volume_hundredth_db, true);
 }
+
+extern "C" void recomp_audio_output_finish_ps5_effect(uint32_t slot)
+{
+    if (slot >= kVoiceCount || !recomp_audio_output_on_owner_thread()) return;
+    std::lock_guard<std::mutex> lock(audio_mutex);
+    const SdlVoice &voice = voices[slot];
+    if (voice.stream) SDL_FlushAudioStream(voice.stream);
+    if (voice.wet_stream) SDL_FlushAudioStream(voice.wet_stream);
+}
 #endif
