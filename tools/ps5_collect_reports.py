@@ -24,38 +24,94 @@ TOTAL = 16 * 1024 * 1024
 SHUTDOWN = {'CRT: shutdown complete', 'SC2 shutdown complete'}
 
 
+def expired_adpcm_tail(record):
+    """Explain a logged zero-byte final window only when every possible clock phase expired."""
+    if (record['event'] != 'audio-adpcm-window' or record['format'] != 0x69
+            or record['flags'] not in (0, 2) or record['decoded_bytes_selected'] != 0
+            or record['decoded_offset'] != 0):
+        return None
+    channels, rate = record['channels'], record['rate']
+    size, cursor = record['source_bytes'], record['decoded_cursor_before']
+    # consume_ps5_audio selects the last 100 ms. Xbox ADPCM uses 36 compressed
+    # bytes per channel for 64 sample frames; the logged cursor is in PCM bytes.
+    prefix_ms = record['elapsed_ms'] - 100
+    if channels not in (1, 2) or not 0 < rate <= 0xffffffff or prefix_ms <= 0:
+        return None
+    blocks, trailing = divmod(size, 36 * channels)
+    total_frames = blocks * 64
+    frame_bytes = 2 * channels
+    decoded_bytes = total_frames * frame_bytes
+    if trailing or cursor % frame_bytes or cursor >= decoded_bytes or decoded_bytes > 0xffffffff:
+        return None
+    remaining = total_frames - cursor // frame_bytes
+    # The unlogged fractional frame remainder is in [0, 999]. Use its minimum
+    # so a one-frame ambiguity cannot turn into a confirmed loss.
+    if remaining * 1000 > prefix_ms * rate:
+        return None
+    return dict(remaining_frames=remaining, remaining_ms=round(remaining * 1000 / rate, 3),
+                window_start_after_previous_service_ms=prefix_ms)
+
+
+def preceding_poll_window(start, end, begin, returned):
+    """Split wall time at the preceding DoWork call's observed cooperative poll."""
+    if begin == returned == 0:
+        return dict(state='start unobserved')
+    if not begin or not start <= begin <= end or (returned and not begin <= returned <= end):
+        return None
+    return dict(state='returned' if returned else 'return unobserved at next entry',
+                entry_to_poll_ns=begin - start, in_poll_wall_ns=(returned or end) - begin,
+                return_to_next_entry_ns=end - returned if returned else None)
+
+
 def summarize_audio_service(stages):
     """Keep guest voice gaps and host intervals within one identified run."""
     gaps = deque(maxlen=16)
     intervals = deque(maxlen=16)
+    last_present = None
+    present_line = re.compile(r'select-boundary epoch=(\d{1,10}) frame=(\d{1,10}) phase=present-submit-return submitted=1')
     gap_line = re.compile(
-        r'(audio-pump-discard|audio-adpcm-window) slot=(\d+) elapsed-ms=(\d+) '
-        r'format=([0-9a-f]+) rate=(\d+) channels=(\d+) size=(\d+) cursor=(\d+) '
-        r'flags=([0-9a-f]+)(?: offset=(\d+) bytes=(\d+))?')
+        r'(audio-pump-discard|audio-adpcm-window) slot=(\d{1,10}) elapsed-ms=(\d{1,20}) '
+        r'format=([0-9a-f]{1,8}) rate=(\d{1,10}) channels=(\d{1,10}) size=(\d{1,10}) cursor=(\d{1,10}) '
+        r'flags=([0-9a-f]{1,8})(?: offset=(\d{1,10}) bytes=(\d{1,10}))?')
     interval_line = re.compile(
-        r'host-audio-interval-ns from=(\d+) to=(\d+) emit=(\d+) gap=(\d+) '
-        r'pipeline=(\d+)/(\d+) pump=(\d+)/(\d+) poll=(\d+)/(\d+) suppressed=(\d+) '
-        r'fields=completed-count/full-duration')
+        r'host-audio-interval-ns from=(\d{1,20}) to=(\d{1,20}) emit=(\d{1,20}) gap=(\d{1,20}) '
+        r'pipeline=(\d{1,20})/(\d{1,20}) pump=(\d{1,20})/(\d{1,20}) poll=(\d{1,20})/(\d{1,20}) '
+        r'suppressed=(\d{1,20}) fields=completed-count/full-duration'
+        r'(?: preceding-poll=(\d{1,20})/(\d{1,20}))?')
     for sequence, stage in stages:
         if stage.startswith(('audio-adpcm-window ', 'audio-pump-discard ')):
             match = gap_line.fullmatch(stage)
             if match:
                 event, slot, delay, fmt, rate, channels, size, cursor, flags, offset, selected = match.groups()
-                gaps.append(dict(sequence=sequence, event=event, slot=int(slot), elapsed_ms=int(delay),
-                                 format=int(fmt, 16), rate=int(rate), channels=int(channels),
-                                 source_bytes=int(size), decoded_cursor_before=int(cursor), flags=int(flags, 16),
-                                 decoded_offset=int(offset) if offset is not None else None,
-                                 decoded_bytes_selected=int(selected) if selected is not None else None))
+                record = dict(sequence=sequence, event=event, slot=int(slot), elapsed_ms=int(delay),
+                              format=int(fmt, 16), rate=int(rate), channels=int(channels),
+                              source_bytes=int(size), decoded_cursor_before=int(cursor), flags=int(flags, 16),
+                              decoded_offset=int(offset) if offset is not None else None,
+                              decoded_bytes_selected=int(selected) if selected is not None else None)
+                tail = expired_adpcm_tail(record)
+                if tail is not None:
+                    record['expired_adpcm_tail'] = tail
+                gaps.append(record)
+        elif stage.endswith('phase=present-submit-return submitted=1'):
+            match = present_line.fullmatch(stage)
+            if match:
+                last_present = dict(sequence=sequence, epoch=int(match[1]), frame=int(match[2]))
         elif stage.startswith('host-audio-interval-ns '):
             match = interval_line.fullmatch(stage)
             if match:
-                start, end, emit, gap, pipelines, gpu_ns, pumps, pump_ns, polls, poll_ns, skipped = map(int, match.groups())
+                start, end, emit, gap, pipelines, gpu_ns, pumps, pump_ns, polls, poll_ns, skipped = map(int, match.groups()[:11])
                 if emit >= end >= start and end - start == gap:
-                    intervals.append(dict(sequence=sequence, start_ns=start, end_ns=end, emitted_ns=emit, gap_ns=gap,
-                                          pipeline_calls=pipelines, pipeline_total_ns=gpu_ns,
-                                          pump_calls=pumps, pump_total_ns=pump_ns, poll_calls=polls,
-                                          poll_total_ns=poll_ns, suppressed_intervals=skipped))
-    return dict(voice_gaps=list(gaps), service_intervals=list(intervals))
+                    interval = dict(sequence=sequence, start_ns=start, end_ns=end, emitted_ns=emit, gap_ns=gap,
+                                    pipeline_calls=pipelines, pipeline_total_ns=gpu_ns, pump_calls=pumps,
+                                    pump_total_ns=pump_ns, poll_calls=polls, poll_total_ns=poll_ns,
+                                    suppressed_intervals=skipped)
+                    if match[12] is not None:
+                        phase = preceding_poll_window(start, end, int(match[12]), int(match[13]))
+                        if phase is not None:
+                            interval['preceding_poll'] = phase
+                    intervals.append(interval)
+    return dict(voice_gaps=list(gaps), service_intervals=list(intervals),
+                last_successful_present_submit=last_present)
 
 
 def parse_report(raw, limit=PER_FILE):
@@ -410,6 +466,39 @@ def self_test():
     assert [event['decoded_bytes_selected'] for event in stats['voice_gaps']] == [252, None]
     assert stats['voice_gaps'][0]['format'] == 0x69 and stats['voice_gaps'][0]['decoded_offset'] == 430
     assert stats['service_intervals'][0]['pipeline_total_ns'] == 12000000
+    assert 'preceding_poll' not in stats['service_intervals'][0]
+    def poll_case(begin, returned):
+        extended = audio.rstrip() + f' preceding-poll={begin}/{returned}\n'
+        return parse_report((one + extended).encode())['runs'][0]['audio_service']['service_intervals'][0]
+    assert poll_case(1000002000, 1000006000)['preceding_poll'] == dict(
+        state='returned', entry_to_poll_ns=2000, in_poll_wall_ns=4000, return_to_next_entry_ns=204994000)
+    assert poll_case(1000002000, 0)['preceding_poll'] == dict(
+        state='return unobserved at next entry', entry_to_poll_ns=2000, in_poll_wall_ns=204998000,
+        return_to_next_entry_ns=None)
+    assert poll_case(0, 0)['preceding_poll'] == dict(state='start unobserved')
+    for begin, returned in [(0, 1000000001), (999999999, 0), (1100000000, 1099999999),
+                            (1205000001, 0), (1205000000, 1205000001)]:
+        assert 'preceding_poll' not in poll_case(begin, returned)
+    assert all('expired_adpcm_tail' not in event for event in stats['voice_gaps'])
+    assert stats['last_successful_present_submit'] is None
+    drop = ('audio-adpcm-window slot=4 elapsed-ms=265 format=69 rate=22050 channels=1 '
+            'size=5580 cursor=12612 flags=2 offset=0 bytes=0')
+    present = 'select-boundary epoch=8 frame=3139 phase=present-submit-return submitted=1'
+    evidence = summarize_audio_service([(6628, drop), (6945, present), (6946, present.replace('submitted=1', 'submitted=0'))])
+    assert evidence['last_successful_present_submit'] == dict(sequence=6945, epoch=8, frame=3139)
+    assert evidence['voice_gaps'][0]['expired_adpcm_tail'] == dict(
+        remaining_frames=3614, remaining_ms=163.9, window_start_after_previous_service_ms=165)
+    stereo = ('audio-adpcm-window slot=1 elapsed-ms=101 format=69 rate=1500 channels=2 '
+              'size=72 cursor=252 flags=0 offset=0 bytes=0')
+    def has_expired_tail(line):
+        return any('expired_adpcm_tail' in row for row in summarize_audio_service([(1, line)])['voice_gaps'])
+    assert has_expired_tail(stereo)  # One frame left, advance is at least one frame.
+    assert not has_expired_tail(stereo.replace('cursor=252', 'cursor=248'))  # Two left, phase unknown.
+    for old, new in [('format=69', 'format=1'), ('flags=0', 'flags=1'), ('rate=1500', 'rate=0'),
+                     ('channels=2', 'channels=3'), ('cursor=252', 'cursor=251'), ('cursor=252', 'cursor=256'),
+                     ('size=72', 'size=71'), ('elapsed-ms=101', 'elapsed-ms=100'), ('offset=0', 'offset=4'),
+                     ('offset=0 bytes=0', ''), ('bytes=0', 'bytes='), ('adpcm-window', 'pump-discard')]:
+        assert not has_expired_tail(stereo.replace(old, new))
     invalid = audio.replace('gap=205000000 ', 'gap=210000000 ')
     assert not parse_report((one + invalid).encode())['runs'][0]['audio_service']['service_intervals']
     assert parse_report((one + audio + '7 SC2 build-id: ' + 'b' * 64).encode())['runs'][0]['audio_service'] is None
