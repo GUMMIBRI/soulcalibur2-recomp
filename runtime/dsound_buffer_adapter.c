@@ -17,6 +17,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(SC2_PS5)
+#include <errno.h>
+extern void sc2_ps5_log_stage(const char *) __attribute__((weak));
+#endif
+
 enum { BUFFER_COUNT = 256, ROOT_SIZE = 0x24, SETTINGS_SIZE = 0xe0, PUBLIC_OFFSET = 0x1c };
 /* DOA2U's full-HRTF tables (response bank, [61][31] map, 45-step center gains).
    SC2 selects the light HRTF and its 5455 tables are not located yet, so 3D
@@ -280,12 +285,59 @@ static void reset_output(Buffer *buffer)
     buffer->hrtf = (RecompHrtfVoice){.filter = filter, .rendered = filter};
 }
 
+#if defined(SC2_PS5)
+/* Keep the installed model's 100 ms service budget. For a non-looping ADPCM
+   voice the most recent part of the interval still has a definite source
+   position even if the voice ended during that interval. */
+static uint32_t consume_ps5_audio(Buffer *buffer, uint64_t now, uint32_t *offset)
+{
+    enum { WINDOW_MS = 100 };
+    RecompDsoundBufferModel *model = &buffer->model;
+    if (now <= model->last_ms || now - model->last_ms <= WINDOW_MS)
+        return recomp_dsound_buffer_consume(model, now, offset);
+
+    const uint64_t elapsed = now - model->last_ms;
+    RecompDsoundBufferModel recent = *model;
+    const uint32_t old_cursor = recent.cursor_bytes;
+    const bool one_shot = buffer->format == 0x69u &&
+        !(model->play_flags & RECOMP_DSOUND_PLAY_LOOPING);
+    /* Advance the real guest clock exactly once, including natural expiry. */
+    uint32_t bytes = recomp_dsound_buffer_consume(model, now, offset);
+    if (one_shot) {
+        /* A copy selects the frames in the final service window. A sound that
+           had already ended at its start contributes zero frames. */
+        recomp_dsound_buffer_cursor(&recent, now - WINDOW_MS);
+        bytes = recomp_dsound_buffer_consume(&recent, now, offset);
+    }
+    if (sc2_ps5_log_stage) {
+        static unsigned gaps, one_shot_gaps;
+        unsigned report = __atomic_fetch_add(one_shot ? &one_shot_gaps : &gaps, 1u, __ATOMIC_RELAXED);
+        if (report < 8u) {
+            const int saved_errno = errno;
+            char line[260];
+            snprintf(line, sizeof line,
+                "%s slot=%u elapsed-ms=%llu format=%x rate=%u channels=%u size=%u cursor=%u flags=%x offset=%u bytes=%u",
+                one_shot ? "audio-adpcm-window" : "audio-pump-discard", (unsigned)(buffer - buffers),
+                (unsigned long long)elapsed, buffer->format, model->sample_rate, buffer->channels,
+                buffer->size, old_cursor, model->play_flags, *offset, bytes);
+            sc2_ps5_log_stage(line);
+            errno = saved_errno;
+        }
+    }
+    return bytes;
+}
+#endif
+
 static void pump(Buffer *buffer, uint64_t now)
 {
     if (!recomp_audio_output_ready()) recomp_stop(2, "dsound:audio-output-failed");
     if (!buffer->model.playing || !buffer->pcm) return;
     uint32_t offset = 0u;
+#if defined(SC2_PS5)
+    uint32_t bytes = consume_ps5_audio(buffer, now, &offset);
+#else
     uint32_t bytes = recomp_dsound_buffer_consume(&buffer->model, now, &offset);
+#endif
     if (!bytes) return;
     int16_t samples[40000];
     uint8_t *pcm = (uint8_t *)samples;
@@ -307,6 +359,21 @@ static void pump(Buffer *buffer, uint64_t now)
                    stopped the game. Now the block is silent, noted once per buffer's data. */
                 if (!buffer->bad_block_noted) {
                     buffer->bad_block_noted = true;
+#if defined(SC2_PS5)
+                    if (sc2_ps5_log_stage) {
+                        static unsigned bad_block_reports;
+                        if (__atomic_fetch_add(&bad_block_reports, 1u, __ATOMIC_RELAXED) < 8u) {
+                            const int saved_errno = errno;
+                            char line[192];
+                            snprintf(line, sizeof line,
+                                "audio-adpcm-invalid slot=%u data=%08x size=%u block=%u channels=%u rate=%u",
+                                (unsigned)(buffer - buffers), buffer->data, buffer->size,
+                                offset / block_bytes * buffer->align, buffer->channels, buffer->model.sample_rate);
+                            sc2_ps5_log_stage(line);
+                            errno = saved_errno;
+                        }
+                    }
+#endif
                     fprintf(stderr, "recomp dsound: buffer %u data=%08x size=%u: block at %u isn't ADPCM "
                             "(%02x %02x %02x %02x); played silent\n", (unsigned)(buffer - buffers),
                             buffer->data, buffer->size, offset / block_bytes * buffer->align,

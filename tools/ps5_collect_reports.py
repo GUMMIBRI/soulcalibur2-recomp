@@ -6,6 +6,7 @@ import json
 import re
 import sys
 import uuid
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, urlencode
@@ -21,6 +22,40 @@ LINE = re.compile(r'([0-9]+) (.*)\Z')
 PER_FILE = 2 * 1024 * 1024
 TOTAL = 16 * 1024 * 1024
 SHUTDOWN = {'CRT: shutdown complete', 'SC2 shutdown complete'}
+
+
+def summarize_audio_service(stages):
+    """Keep guest voice gaps and host intervals within one identified run."""
+    gaps = deque(maxlen=16)
+    intervals = deque(maxlen=16)
+    gap_line = re.compile(
+        r'(audio-pump-discard|audio-adpcm-window) slot=(\d+) elapsed-ms=(\d+) '
+        r'format=([0-9a-f]+) rate=(\d+) channels=(\d+) size=(\d+) cursor=(\d+) '
+        r'flags=([0-9a-f]+)(?: offset=(\d+) bytes=(\d+))?')
+    interval_line = re.compile(
+        r'host-audio-interval-ns from=(\d+) to=(\d+) emit=(\d+) gap=(\d+) '
+        r'pipeline=(\d+)/(\d+) pump=(\d+)/(\d+) poll=(\d+)/(\d+) suppressed=(\d+) '
+        r'fields=completed-count/full-duration')
+    for sequence, stage in stages:
+        if stage.startswith(('audio-adpcm-window ', 'audio-pump-discard ')):
+            match = gap_line.fullmatch(stage)
+            if match:
+                event, slot, delay, fmt, rate, channels, size, cursor, flags, offset, selected = match.groups()
+                gaps.append(dict(sequence=sequence, event=event, slot=int(slot), elapsed_ms=int(delay),
+                                 format=int(fmt, 16), rate=int(rate), channels=int(channels),
+                                 source_bytes=int(size), decoded_cursor_before=int(cursor), flags=int(flags, 16),
+                                 decoded_offset=int(offset) if offset is not None else None,
+                                 decoded_bytes_selected=int(selected) if selected is not None else None))
+        elif stage.startswith('host-audio-interval-ns '):
+            match = interval_line.fullmatch(stage)
+            if match:
+                start, end, emit, gap, pipelines, gpu_ns, pumps, pump_ns, polls, poll_ns, skipped = map(int, match.groups())
+                if emit >= end >= start and end - start == gap:
+                    intervals.append(dict(sequence=sequence, start_ns=start, end_ns=end, emitted_ns=emit, gap_ns=gap,
+                                          pipeline_calls=pipelines, pipeline_total_ns=gpu_ns,
+                                          pump_calls=pumps, pump_total_ns=pump_ns, poll_calls=polls,
+                                          poll_total_ns=poll_ns, suppressed_intervals=skipped))
+    return dict(voice_gaps=list(gaps), service_intervals=list(intervals))
 
 
 def parse_report(raw, limit=PER_FILE):
@@ -64,6 +99,7 @@ def parse_report(raw, limit=PER_FILE):
                            opaque_context_records=opaque_count,
                            opaque_context_interpretation='unverified opaque bytes; not decoded registers or a backtrace',
                            gpu_first_errors=gpu_errors,
+                           audio_service=summarize_audio_service(stages) if len(build_ids) == 1 else None,
                            capture_registration_statuses=capture_statuses,
                            safe_address_anchors=anchors,
                            entry_marker_observed=stages[0] == (1, 'application entry before CRT')))
@@ -363,6 +399,20 @@ def self_test():
     assert value['runs'][1]['closure'] == 'no shutdown marker'
     assert not value['runs'][1]['build_identity_observed']
     assert not value['runs'][1]['crash_proven']
+    assert value['runs'][1]['audio_service'] is None
+    audio = ('4 audio-adpcm-window slot=4 elapsed-ms=205 format=69 rate=1259 channels=1 '
+             'size=18432 cursor=166 flags=2 offset=430 bytes=252\n'
+             '5 audio-pump-discard slot=1 elapsed-ms=205 format=69 rate=16667 channels=1 '
+             'size=14868 cursor=2200 flags=1\n'
+             '6 host-audio-interval-ns from=1000000000 to=1205000000 emit=1205100000 gap=205000000 '
+             'pipeline=2/12000000 pump=1/2000000 poll=1/20000000 suppressed=0 fields=completed-count/full-duration\n')
+    stats = parse_report((one + audio).encode())['runs'][0]['audio_service']
+    assert [event['decoded_bytes_selected'] for event in stats['voice_gaps']] == [252, None]
+    assert stats['voice_gaps'][0]['format'] == 0x69 and stats['voice_gaps'][0]['decoded_offset'] == 430
+    assert stats['service_intervals'][0]['pipeline_total_ns'] == 12000000
+    invalid = audio.replace('gap=205000000 ', 'gap=210000000 ')
+    assert not parse_report((one + invalid).encode())['runs'][0]['audio_service']['service_intervals']
+    assert parse_report((one + audio + '7 SC2 build-id: ' + 'b' * 64).encode())['runs'][0]['audio_service'] is None
     assert parse_report(b'1 application entry before CRT\n2 CRT: shutdown complete\n')['runs'][0]['closure'] == 'shutdown marker observed'
     fatal_header = 'SC2 fatal POSIX observation v1; signal=11 si_code=1 si_addr=0x0000000000000010 context=0x0000000000010000'
     gpu_error = 'GPU stage=create-device result=-1 a=0 b=0 first_negative=1'
