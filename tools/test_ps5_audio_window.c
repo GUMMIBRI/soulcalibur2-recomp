@@ -10,9 +10,11 @@
 #include "dsound_buffer_adapter_test.c"
 #undef recomp_audio_output_submit
 #undef main
+#include "../runtime/sc2_audio_effect_onset.h"
 
 enum { BANK = 0x200000, BANK_STRIDE = 0x20000, VOICES = 4 };
 static unsigned submissions[VOICES];
+static unsigned effect_calls;
 static int baseline;
 
 static int predictor(unsigned slot, unsigned block, unsigned channel)
@@ -30,10 +32,18 @@ void recomp_audio_output_submit(uint32_t slot, const uint8_t *pcm, uint32_t byte
     original_fixture_submit(slot, pcm, bytes, rate, channels, bits, volume);
 }
 
+void recomp_audio_output_submit_ps5_effect(uint32_t slot, const uint8_t *pcm, uint32_t bytes,
+    uint32_t rate, uint32_t channels, uint32_t bits, int32_t volume)
+{
+    ++effect_calls;
+    recomp_audio_output_submit(slot, pcm, bytes, rate, channels, bits, volume);
+}
+
 static void begin(unsigned channels)
 {
     fixture(0x69, (uint16_t)channels, 0);
     memset(submissions, 0, sizeof submissions);
+    effect_calls = 0;
 }
 
 static uint32_t start(unsigned slot, unsigned channels, unsigned blocks,
@@ -89,6 +99,7 @@ static void four_effects(void)
         CHECK(submissions[i] == (baseline ? 0u : 1u));
     }
     CHECK(output_calls == (baseline ? 0u : VOICES));
+    CHECK(effect_calls == (baseline ? 0u : VOICES));
     now += 100;
     recomp_dsound_buffers_pump();
     CHECK(output_calls == (baseline ? 0u : VOICES));
@@ -146,6 +157,7 @@ static void streaming_and_maximum(void)
     now += 8;
     recomp_dsound_buffers_pump();
     CHECK(output_calls == 1);
+    CHECK(effect_calls == 0);
     expect_pcm(0, 1, 77, 8);
 
     begin(2);
@@ -154,14 +166,19 @@ static void streaming_and_maximum(void)
     CHECK(status_of(h) == 1);
     if (!baseline) expect_pcm(0, 2, 200, 20000);
     CHECK(output_calls == (baseline ? 0u : 1u));
+    CHECK(effect_calls == (baseline ? 0u : 1u));
 
     fixture(1, 1, 0); /* Ordinary PCM retains its installed late-service behavior. */
+    effect_calls = 0;
     CHECK(CALL(0x162da7, DEVICE, DESC, OUTPUT, 0) == 0);
     h = read32(OUTPUT);
     CHECK(CALL(0x162815, h, BANK, 2000) == 0);
     CHECK(CALL(0x161dcd, h, 0, 0, 0) == 0);
     now = 205;
     CHECK(status_of(h) == 1 && output_calls == 0);
+    now += 10;
+    recomp_dsound_buffers_pump();
+    CHECK(output_calls == 1 && effect_calls == 0);
 }
 
 int main(int argc, char **argv)
