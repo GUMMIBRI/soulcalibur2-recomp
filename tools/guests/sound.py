@@ -18,8 +18,9 @@ u8 0x0a, u16 flags (the bank's id), u16 sounds, u16 header size, u32 data size, 
 u8 (+2), u8 (+3: the Xbox's +0x0c), u8 x2 (+4: 100, 100), ..., u8 (+0x10, +0x11, +0x12: the Xbox's +0x0b, +0x05,
 +0x0e), u16 pitch (+0x18: 4096 is 48 kHz), s16 detune (+0x1a: the Xbox's pitch), u8 (+0x1c: the Xbox's +0x34),
 u8 (+0x1e: the Xbox's +0x02), ..., u32 data size (+0x38), u32 data offset (+0x3c). The samples are PS-ADPCM
-(16-byte frames of 28 samples); a 32-byte sound is a placeholder, which the Xbox's banks hold as 18432 bytes of
-silence at 1000 Hz. Learned from the 27440 sounds both discs have.
+(16-byte frames of 28 samples). This converter replaces a 32-byte placeholder with 18432 zero bytes at
+1000 Hz. Matching retail Xbox records are mostly zero but can contain a short nonzero leading burst;
+their size and rate do not establish silence. Learned from the 27440 sounds both discs have.
 """
 import struct
 
@@ -79,9 +80,10 @@ def _ima_step(nibble, predictor, index):
 
 
 def xbox_encode(samples):
-    """Xbox ADPCM blocks: a header (s16 first sample, u8 step index, u8 0) then 64 more samples' nibbles
-    (8 bytes of 4-bit codes at a time, low nibble first). The first sample of the next block repeats the
-    decoder's state, so each block starts exact."""
+    """A mono block stores a predictor header and 64 delta nibbles, low nibble first. Playback emits
+    the predictor and the first 63 deltas. The encoder's final delta uses one lookahead sample and
+    updates the carried step index; playback skips that nibble. Advancing by 64 source samples makes
+    that lookahead sample the next block's explicit predictor."""
     out = bytearray()
     index = 0
     samples = list(samples)
@@ -116,14 +118,16 @@ def xbox_encode(samples):
 
 
 def xbox_decode(data, samples=None):
+    """Decode complete mono blocks as 64 samples each, optionally sliced to the supplied sample limit."""
     out = []
     for at in range(0, len(data) - BLOCK + 1, BLOCK):
         predictor, index, _ = struct.unpack_from("<hBB", data, at)
         out.append(predictor)
-        for byte in data[at + 4:at + BLOCK]:
-            for nibble in (byte & 15, byte >> 4):
-                predictor, index = _ima_step(nibble, predictor, index)
-                out.append(predictor)
+        for n in range(BLOCK_SAMPLES - 1):
+            byte = data[at + 4 + n // 2]
+            nibble = (byte >> ((n & 1) * 4)) & 15
+            predictor, index = _ima_step(nibble, predictor, index)
+            out.append(predictor)
     return out[:samples] if samples is not None else out
 
 
@@ -223,7 +227,7 @@ def ps_adpcm_decode(data):
     return out
 
 
-_PLACEHOLDER = 18432   # (the Xbox's silent stand-in for the PS2's 32-byte sounds, at 1000 Hz)
+_PLACEHOLDER = 18432   # converter's zero-filled stand-in for PS2 32-byte placeholders, at 1000 Hz
 
 
 def _ps2_rate(pitch):

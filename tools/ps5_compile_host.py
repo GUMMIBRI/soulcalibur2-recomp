@@ -196,7 +196,8 @@ def merged_sources():
     runtime = base / "recomp-runtime"
     runtime.mkdir(parents=True, exist_ok=True)
     origins = {}
-    for folder in (RUNTIME, ROOT / "runtime"):
+    # Keep console-only backend overrides out of the desktop build.
+    for folder in (RUNTIME, ROOT / "runtime", ROOT / "platform/ps5/runtime"):
         for source in folder.rglob("*"):
             if source.is_file() and source.suffix in (".h", ".c", ".cpp", ".S", ".inc"):
                 origins[source.relative_to(folder)] = source
