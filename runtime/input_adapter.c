@@ -38,6 +38,30 @@ static RecompInputModel input_model;
 static RecompInputFeedbackSink feedback_sink;
 static RecompInputSampleSource input_source;
 
+
+#if defined(SC2_PS5)
+#include "input_pulse_source.h"
+extern uint64_t sc2_host_work_now_ns(void);
+extern void sc2_ps5_log_stage(const char *);
+static bool yb_held;
+static unsigned yb_reports;
+
+static void trace_first_pad_chord(uint32_t packet, const RecompInputGamepad *pad)
+{
+    const unsigned y = pad->analog_buttons[RECOMP_INPUT_ANALOG_Y];
+    const unsigned b = pad->analog_buttons[RECOMP_INPUT_ANALOG_B];
+    const bool pressed = y != 0 && b != 0;
+    if (pressed && !yb_held && yb_reports < 64u) {
+        char line[160];
+        ++yb_reports;
+        snprintf(line, sizeof line, "input-chord pad=0 xbox=Y+B ns=%llu packet=%u y=%u b=%u",
+            (unsigned long long)sc2_host_work_now_ns(), (unsigned)packet, y, b);
+        sc2_ps5_log_stage(line);
+    }
+    yb_held = pressed;
+}
+#endif
+
 static uint32_t stack_argument(uint32_t entry_esp, uint32_t index)
 {
     return *recomp_memory_u32(entry_esp + 4u + index * 4u);
@@ -70,6 +94,9 @@ static void refresh_connections(void)
 void recomp_input_adapter_reset(void)
 {
     /* A neutral port-0 pad is the bring-up policy even without a host source. */
+#if defined(SC2_PS5)
+    yb_held = false;
+#endif
     recomp_input_reset(&input_model, 1u);
     feedback_sink = NULL;
     input_source = NULL;
@@ -95,6 +122,9 @@ static void xinit_devices_adapter(void)
     uint32_t entry_esp = recomp_runtime.registers.esp;
     /* Native XInput owns device allocation; Xbox USB preallocation is unused.
        Retain the host sample source installed by the runner. */
+#if defined(SC2_PS5)
+    yb_held = false;
+#endif
     recomp_input_reset(&input_model, 1u);
     fprintf(stderr, "recomp input: XInitDevices using native input model\n");
     finish(entry_esp, 2u, 0u);
@@ -137,6 +167,9 @@ static void xinput_close_adapter(void)
     uint32_t handle = stack_argument(entry_esp, 0u);
     uint32_t port;
 
+#if defined(SC2_PS5)
+    if (recomp_input_handle_port(handle, &port) && port == 0u) yb_held = false;
+#endif
     recomp_input_close(&input_model, handle);
     /* A closed port no longer receives feedback, so stop its motors. */
     if (feedback_sink != NULL && recomp_input_handle_port(handle, &port)) {
@@ -216,6 +249,9 @@ static void xinput_get_state_adapter(void)
             recomp_guest_memset(output, 0, XINPUT_STATE_SIZE);
             *recomp_memory_u32(output) = packet;
             write_gamepad(output + 4u, &gamepad);
+#if defined(SC2_PS5)
+            if (recomp_input_handle_port(handle, &port) && port == 0u) trace_first_pad_chord(packet, &gamepad);
+#endif
             result = ERROR_SUCCESS;
         } else if (recomp_input_handle_port(handle, &port)) {
             *recomp_memory_u32(output) = input_model.ports[port].packet_number;

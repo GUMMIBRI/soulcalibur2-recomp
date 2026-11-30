@@ -1,8 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "dsound_buffer_adapter.h"
-#if defined(SC2_PS5)
-#include "sc2_audio_effect_onset.h"
-#endif
 #include "dsound_api_adapter.h"
 #include "dsound_buffer_model.h"
 #include "dsound_mix_model.h"
@@ -306,7 +303,11 @@ static uint32_t consume_ps5_audio(Buffer *buffer, uint64_t now, uint32_t *offset
         !(model->play_flags & RECOMP_DSOUND_PLAY_LOOPING);
     /* Advance the real guest clock exactly once, including natural expiry. */
     uint32_t bytes = recomp_dsound_buffer_consume(model, now, offset);
-    if (one_shot) {
+    if (buffer->format == 1u && (model->play_flags & RECOMP_DSOUND_PLAY_LOOPING)) {
+        /* Resume looping PCM at the most recent 10 ms slice after a missed service interval. */
+        recomp_dsound_buffer_cursor(&recent, now - 10u);
+        bytes = recomp_dsound_buffer_consume(&recent, now, offset);
+    } else if (one_shot) {
         /* A copy selects the frames in the final service window. A sound that
            had already ended at its start contributes zero frames. */
         recomp_dsound_buffer_cursor(&recent, now - WINDOW_MS);
@@ -320,7 +321,7 @@ static uint32_t consume_ps5_audio(Buffer *buffer, uint64_t now, uint32_t *offset
             char line[260];
             snprintf(line, sizeof line,
                 "%s slot=%u elapsed-ms=%llu format=%x rate=%u channels=%u size=%u cursor=%u flags=%x offset=%u bytes=%u",
-                one_shot ? "audio-adpcm-window" : "audio-pump-discard", (unsigned)(buffer - buffers),
+                one_shot ? "audio-adpcm-window" : bytes ? "audio-pcm-window" : "audio-pump-discard", (unsigned)(buffer - buffers),
                 (unsigned long long)elapsed, buffer->format, model->sample_rate, buffer->channels,
                 buffer->size, old_cursor, model->play_flags, *offset, bytes);
             sc2_ps5_log_stage(line);
@@ -407,14 +408,8 @@ static void pump(Buffer *buffer, uint64_t now)
     if (!recomp_audio_output_ready()) recomp_stop(2, "dsound:audio-output-failed");
     apply_routing(buffer);
     const uint32_t slot = (uint32_t)(buffer - buffers);
-    void (*submit)(uint32_t, const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, int32_t) =
-        recomp_audio_output_submit;
-#if defined(SC2_PS5)
-    if (buffer->format == 0x69u && !(buffer->model.play_flags & RECOMP_DSOUND_PLAY_LOOPING))
-        submit = recomp_audio_output_submit_ps5_effect;
-#endif
     if (!buffer->is3d) {
-        submit(slot, pcm, bytes, buffer->model.sample_rate, buffer->channels,
+        recomp_audio_output_submit(slot, pcm, bytes, buffer->model.sample_rate, buffer->channels,
             buffer->format == 0x69u ? 16u : buffer->bits, buffer->volume);
     }
     /* The APU filters 3D voices at 48 kHz; pieces keep each submission in bounds. */
@@ -425,16 +420,10 @@ static void pump(Buffer *buffer, uint64_t now)
         uint32_t piece = frames - done < limit ? frames - done : limit;
         uint32_t rendered = recomp_hrtf_render(&buffer->hrtf, samples + done, piece,
             buffer->model.sample_rate, ears, 20000u);
-        if (rendered) submit(slot, (const uint8_t *)ears, rendered * 12u,
+        if (rendered) recomp_audio_output_submit(slot, (const uint8_t *)ears, rendered * 12u,
             RECOMP_HRTF_RATE, 3u, 32u, buffer->volume);
         done += piece;
     }
-#if defined(SC2_PS5)
-    /* Mark natural completion after the last submission so SDL can release
-       its resampler tail. An already expired window returned without audio. */
-    if (buffer->format == 0x69u && !buffer->model.playing)
-        recomp_audio_output_finish_ps5_effect(slot);
-#endif
     if (!recomp_audio_output_ready()) recomp_stop(2, "dsound:audio-output-failed");
 }
 

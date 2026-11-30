@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "dsound_api_adapter.h"
+#include "sc2_host_work_timing.h"
 #include "dsound_device_model.h"
 #include "dsound_buffer_adapter.h"
 #include "dsound_effects_adapter.h"
@@ -146,11 +147,22 @@ static void cooperative_level(void)
 
 static void do_work(void)
 {
+    const Sc2HostAudioInterval audio_interval = sc2_host_work_audio_entry_v2(sc2_host_work_now_ns());
     if (device.handle != 0u) {
         recomp_dsound_require_device(device.handle);
+        const uint64_t pump_begin_ns = sc2_host_work_now_ns();
         recomp_dsound_buffers_pump();
+        sc2_host_work_record(SC2_HOST_AUDIO_PUMP, pump_begin_ns, sc2_host_work_now_ns());
     }
     recomp_runtime.registers.esp += 4u;
+    /* Automatic locals stay on this fiber's native stack across the poll. */
+    const uint64_t poll_begin_ns = sc2_host_work_now_ns();
+    sc2_host_work_begin_audio_poll(audio_interval.call_id, poll_begin_ns);
+    recomp_kernel_poll();
+    const uint64_t poll_end_ns = sc2_host_work_now_ns();
+    sc2_host_work_end_audio_poll(audio_interval.call_id, poll_end_ns);
+    sc2_host_work_record(SC2_HOST_AUDIO_POLL, poll_begin_ns, poll_end_ns);
+    sc2_host_work_flush_v2(&audio_interval, poll_end_ns);
 }
 
 /* The return address names which unbound API the caller reached. */
