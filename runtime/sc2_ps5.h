@@ -373,7 +373,9 @@ inline bool PS5DiscoverGame(const std::filesystem::path &root, std::string &xbe,
     std::error_code ec;
     std::vector<std::filesystem::path> images;
     std::size_t entries = 0;
-    for (std::filesystem::directory_iterator it(files, ec), end; !ec && it != end; it.increment(ec)) {
+    std::filesystem::directory_iterator it(files, ec), end;
+    const bool absentAtOpen = ec == std::errc::no_such_file_or_directory;
+    for (; !ec && it != end; it.increment(ec)) {
         if (++entries > 256) {
             error = "too many entries in game files; select --disc or --xbe explicitly";
             return false;
@@ -383,6 +385,12 @@ inline bool PS5DiscoverGame(const std::filesystem::path &root, std::string &xbe,
         if (extension != ".iso") continue;
         const auto file = PS5AssetFile(it->path(), root);
         if (!file.empty() && std::find(images.begin(), images.end(), file) == images.end()) images.push_back(file);
+    }
+    // A missing optional folder may fall back to legacy layouts. A failed
+    // enumeration is not proof of absence and must not silently choose one.
+    if (ec && !absentAtOpen) {
+        error = "cannot read game files directory " + files.string() + ": " + ec.message();
+        return false;
     }
     if (images.size() > 1) {
         error = "multiple disc images in " + files.string() + "; name the Xbox image disc.iso or select --disc explicitly";
